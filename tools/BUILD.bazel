@@ -25,3 +25,8 @@ alias(
     name = "iree-run-module",
     actual = "//runtime/src/iree/tools/iree-run-module",
 )
+
+alias(
+    name = "iree-serve-device",
+    actual = "//runtime/src/iree/tools/iree-serve-device",
+)
