@@ -22,6 +22,7 @@ iree_cc_binary(
     iree::base::threading
     iree::base::tooling::flags
     iree::hal
+    iree::hal::remote::protocol::common
     iree::hal::remote::server
     iree::hal::remote::util::recv_pool
     iree::net::carrier::shm::factory
