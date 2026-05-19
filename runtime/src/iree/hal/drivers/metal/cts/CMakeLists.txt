@@ -43,3 +43,14 @@ iree_hal_cts_test_suite(
   TESTDATA_LIBS
     ::testdata_metal_spirv_lib
 )
+
+iree_hal_remote_cts_test_suite(
+  SOURCE_BACKEND_NAME
+    metal
+  SOURCE_BACKENDS_LIB
+    ::backends
+  TESTDATA_LIBS
+    ::testdata_metal_spirv_lib
+  NAME
+    remote
+)

@@ -37,6 +37,25 @@ iree_cc_library(
 endif()
 
 if(IREE_HAL_DRIVER_HIP)
+iree_hal_cts_testdata(
+  FORMAT_NAME
+    hip
+  TARGET_DEVICE
+    "hip"
+  IDENTIFIER
+    "iree_cts_testdata_hip"
+  BACKEND_NAME
+    "hip"
+  FORMAT_STRING
+    [=["HSACO"]=]
+  TESTDATA_DIR
+    "${PROJECT_SOURCE_DIR}/runtime/src/iree/hal/cts/testdata"
+  FLAGS
+
+)
+endif()
+
+if(IREE_HAL_DRIVER_HIP)
 iree_hal_cts_test_suite(
   BACKENDS_LIB
     ::backends
@@ -45,13 +64,30 @@ iree_hal_cts_test_suite(
   ARGS
     "--hip_use_streams=true"
   LABELS
+    "driver=hip"
+    "requires-gpu-amd"
     "iree-build-requirement=runtime.hal.hip"
     "iree-run-requirement=runtime.resource.amd_gpu"
     "runtime-resource=amd-gpu"
   RESOURCE_GROUP
-    iree-hal-drivers-hip-tests
+    hip_driver
 )
 endif()
+
+iree_hal_remote_cts_test_suite(
+  SOURCE_BACKEND_NAME
+    hip
+  SOURCE_BACKENDS_LIB
+    ::backends
+  NAME
+    remote_stream
+  ARGS
+    "--hip_use_streams=true"
+  LABELS
+    "requires-gpu-amd"
+  RESOURCE_GROUP
+    hip_driver
+)
 
 if(IREE_HAL_DRIVER_HIP)
 iree_hal_cts_test_suite(
@@ -63,12 +99,30 @@ iree_hal_cts_test_suite(
     "--hip_use_streams=false"
     "--gtest_filter=-CTS/QueueTransferTest.*:CTS/AsyncTransientBufferTest.*:CTS/TransientBufferTest.*"
   LABELS
+    "driver=hip"
+    "requires-gpu-amd"
     "iree-build-requirement=runtime.hal.hip"
     "iree-run-requirement=runtime.resource.amd_gpu"
     "runtime-resource=amd-gpu"
   RESOURCE_GROUP
-    iree-hal-drivers-hip-tests
+    hip_driver
 )
 endif()
+
+iree_hal_remote_cts_test_suite(
+  SOURCE_BACKEND_NAME
+    hip
+  SOURCE_BACKENDS_LIB
+    ::backends
+  NAME
+    remote_graph
+  ARGS
+    "--hip_use_streams=false"
+    "--gtest_filter=-CTS/QueueTransferTest.*:CTS/AsyncTransientBufferTest.*:CTS/TransientBufferTest.*"
+  LABELS
+    "requires-gpu-amd"
+  RESOURCE_GROUP
+    hip_driver
+)
 
 ### BAZEL_TO_CMAKE_PRESERVES_ALL_CONTENT_BELOW_THIS_LINE ###

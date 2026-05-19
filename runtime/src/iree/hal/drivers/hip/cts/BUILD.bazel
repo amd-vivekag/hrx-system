@@ -10,6 +10,8 @@ load("//build_tools/bazel:cmake.bzl", "iree_cmake_extra_content")
 load(
     "//build_tools/bazel:iree_hal_cts_test_suite.bzl",
     "iree_hal_cts_test_suite",
+    "iree_hal_cts_testdata",
+    "iree_hal_remote_cts_test_suite",
 )
 load("//runtime/build_tools/bazel:cc.bzl", "iree_runtime_cc_library")
 
@@ -46,10 +48,43 @@ iree_runtime_cc_library(
     alwayslink = True,
 )
 
+iree_hal_cts_testdata(
+    backend_name = "hip",
+    flag_values = {
+        "ROCM_BC_DIR": "@amdgpu_device_libs//:bitcode",
+        "ROCM_TARGET": "//build_tools/bazel:rocm_test_target",
+    },
+    flags = [
+        "--iree-rocm-target={ROCM_TARGET}",
+        "--iree-rocm-bc-dir={ROCM_BC_DIR}",
+    ],
+    format_name = "hip",
+    format_string = '"HSACO"',
+    identifier = "iree_cts_testdata_hip",
+    target_device = "hip",
+    testdata = "//runtime/src/iree/hal/cts/testdata:executable_srcs",
+)
+
 iree_hal_cts_test_suite(
     name = "stream",
     args = ["--hip_use_streams=true"],
     backends_lib = ":backends",
+    resource_group = "hip_driver",
+    tags = [
+        "driver=hip",
+        "requires-gpu-amd",
+    ],
+)
+
+iree_hal_remote_cts_test_suite(
+    name = "remote_stream",
+    args = ["--hip_use_streams=true"],
+    resource_group = "hip_driver",
+    source_backend_name = "hip",
+    source_backends_lib = ":backends",
+    tags = [
+        "requires-gpu-amd",
+    ],
 )
 
 iree_hal_cts_test_suite(
@@ -59,4 +94,23 @@ iree_hal_cts_test_suite(
         "--gtest_filter=-CTS/QueueTransferTest.*:CTS/AsyncTransientBufferTest.*:CTS/TransientBufferTest.*",
     ],
     backends_lib = ":backends",
+    resource_group = "hip_driver",
+    tags = [
+        "driver=hip",
+        "requires-gpu-amd",
+    ],
+)
+
+iree_hal_remote_cts_test_suite(
+    name = "remote_graph",
+    args = [
+        "--hip_use_streams=false",
+        "--gtest_filter=-CTS/QueueTransferTest.*:CTS/AsyncTransientBufferTest.*:CTS/TransientBufferTest.*",
+    ],
+    resource_group = "hip_driver",
+    source_backend_name = "hip",
+    source_backends_lib = ":backends",
+    tags = [
+        "requires-gpu-amd",
+    ],
 )

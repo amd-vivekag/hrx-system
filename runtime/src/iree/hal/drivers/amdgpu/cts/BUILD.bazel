@@ -8,7 +8,11 @@
 
 load("//build_tools/amdgpu:cts.bzl", "iree_amdgpu_hal_cts_testdata")
 load("//build_tools/bazel:cmake.bzl", "iree_cmake_extra_content")
-load("//build_tools/bazel:iree_hal_cts_test_suite.bzl", "iree_hal_cts_test_suite")
+load(
+    "//build_tools/bazel:iree_hal_cts_test_suite.bzl",
+    "iree_hal_cts_test_suite",
+    "iree_hal_remote_cts_test_suite",
+)
 load("//runtime/build_tools/bazel:cc.bzl", "iree_runtime_cc_library")
 
 package(
@@ -67,5 +71,18 @@ iree_amdgpu_hal_cts_testdata(
 
 iree_hal_cts_test_suite(
     backends_lib = ":backends",
+    tags = [
+        "driver=amdgpu",
+        "requires-gpu-amd",
+    ],
+    testdata_libs = [":testdata_amdgpu"],
+)
+
+iree_hal_remote_cts_test_suite(
+    source_backend_name = "amdgpu",
+    source_backends_lib = ":backends",
+    tags = [
+        "requires-gpu-amd",
+    ],
     testdata_libs = [":testdata_amdgpu"],
 )

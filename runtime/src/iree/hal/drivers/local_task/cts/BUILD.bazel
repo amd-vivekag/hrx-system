@@ -4,8 +4,15 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+# CTS test binaries for the local-task HAL driver.
+
+load(
+    "//build_tools/bazel:iree_hal_cts_test_suite.bzl",
+    "iree_hal_cts_test_suite",
+    "iree_hal_cts_testdata",
+    "iree_hal_remote_cts_test_suite",
+)
 load("//runtime/build_tools/bazel:cc.bzl", "iree_runtime_cc_library")
-load("//runtime/build_tools/bazel:hal_cts.bzl", "iree_runtime_hal_cts_test_suite")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -25,6 +32,34 @@ iree_runtime_cc_library(
     alwayslink = True,
 )
 
-iree_runtime_hal_cts_test_suite(
-    backends = ":backends",
+iree_hal_cts_testdata(
+    backend_name = "local_task",
+    flags = [
+        "--iree-hal-local-target-device-backends=llvm-cpu",
+        "--iree-llvmcpu-target-cpu=generic",
+    ],
+    format_name = "llvm_cpu",
+    format_string = '"embedded-elf-" IREE_ARCH',
+    identifier = "iree_cts_testdata_llvm_cpu",
+    target_device = "local",
+    testdata = "//runtime/src/iree/hal/cts/testdata:executable_srcs",
+)
+
+iree_hal_cts_testdata(
+    backend_name = "local_task",
+    flags = ["--iree-hal-local-target-device-backends=vmvx"],
+    format_name = "vmvx",
+    format_string = '"vmvx-bytecode-fb"',
+    identifier = "iree_cts_testdata_vmvx",
+    target_device = "local",
+    testdata = "//runtime/src/iree/hal/cts/testdata:executable_srcs",
+)
+
+iree_hal_cts_test_suite(
+    backends_lib = ":backends",
+)
+
+iree_hal_remote_cts_test_suite(
+    source_backend_name = "local_task",
+    source_backends_lib = ":backends",
 )

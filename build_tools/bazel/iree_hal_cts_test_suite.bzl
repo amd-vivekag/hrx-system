@@ -25,9 +25,6 @@ def _camel_case(snake_str):
         result += part.capitalize()
     return result
 
-def _ignore_unused(*_args):
-    pass
-
 def _empty_testdata_impl(ctx):
     guard = "%s_H_" % ctx.attr.identifier.upper()
     header = "\n".join([
@@ -128,24 +125,31 @@ def iree_hal_cts_testdata(
         data = [],
         testonly = True,
         **kwargs):
-    """Registers an empty CTS executable-data library for legacy callsites.
+    """Creates an empty runtime CTS testdata library for a backend format.
 
     Args:
-      format_name: CTS executable format name.
-      target_device: Legacy compiler target device name.
-      identifier: C identifier prefix for the empty TOC.
-      backend_name: CTS backend name.
-      format_string: HAL executable format string.
-      testdata: Legacy compiler testdata sources.
-      flags: Legacy compiler flags.
-      flag_values: Placeholder values used by CMake format variants.
+      format_name: Short name used for generated target names.
+      target_device: Compiler target device accepted for API compatibility.
+      identifier: C identifier used for the generated empty TOC symbols.
+      backend_name: CTS backend name registered for this testdata format.
+      format_string: C expression used for the executable format string.
+      testdata: Compiler input source label accepted for API compatibility.
+      flags: Compiler flags accepted for API compatibility.
+      flag_values: Compiler flag placeholders accepted for API compatibility.
       cmake_format_variant_values: Optional CMake format variant placeholders.
-      data: Legacy data dependencies.
+      data: Additional compiler inputs accepted for API compatibility.
       testonly: Whether generated targets are test-only.
-      **kwargs: Common attributes forwarded to generated targets.
-    """
-    _ignore_unused(target_device, testdata, flags, data)
+      **kwargs: Common Bazel attributes forwarded to generated libraries.
 
+    Returns:
+      Label of the generated testdata registration library.
+    """
+    if not target_device:
+        fail("iree_hal_cts_testdata: target_device is required")
+    if not testdata:
+        fail("iree_hal_cts_testdata: testdata is required")
+    if flags == None or flag_values == None or data == None:
+        fail("iree_hal_cts_testdata: flags, flag_values, and data must be lists or dicts")
     testdata_name = "testdata_%s" % format_name
     header = "%s.h" % testdata_name
     source = "%s.c" % testdata_name
@@ -218,6 +222,7 @@ def iree_hal_cts_testdata(
         testonly = testonly,
         alwayslink = True,
     )
+    return ":%s_lib" % testdata_name
 
 def iree_hal_cts_test_suite(
         backends_lib,
@@ -225,33 +230,118 @@ def iree_hal_cts_test_suite(
         testdata_libs = [],
         testdata = None,
         flag_values = {},
+        name = "",
+        args = [],
+        resource_group = None,
+        tags = [],
+        testonly = True,
         **kwargs):
-    """Creates runtime HAL CTS tests from explicit testdata libraries.
+    """Generates runtime CTS tests and optional testdata registration stubs.
 
     Args:
-      backends_lib: Driver-specific backend registration library.
-      executable_formats: Legacy compiler-driven executable formats.
-      testdata_libs: Prebuilt CTS executable-data registration libraries.
-      testdata: Legacy compiler testdata sources.
-      flag_values: Legacy compiler format placeholder values.
-      **kwargs: Common attributes forwarded to generated targets.
+      backends_lib: Driver backend registration library.
+      executable_formats: Optional compiler-backed format descriptions.
+      testdata_libs: Prebuilt executable payload registration libraries.
+      testdata: Compiler input source label used for format registration stubs.
+      flag_values: Compiler flag placeholders forwarded to testdata stubs.
+      name: Optional prefix for generated test targets.
+      args: Runtime arguments passed to generated tests.
+      resource_group: Resource group used to serialize generated tests.
+      tags: Tags applied to generated tests.
+      testonly: Whether generated targets are test-only.
+      **kwargs: Common Bazel attributes forwarded to generated targets.
     """
-    _ignore_unused(flag_values)
+    if executable_formats and not testdata:
+        fail("iree_hal_cts_test_suite: testdata is required when executable_formats is provided")
 
-    if executable_formats:
-        fail(
-            "iree_hal_cts_test_suite cannot compile CTS executable testdata " +
-            "from executable_formats; generate explicit testdata libraries " +
-            "and pass them via testdata_libs",
-        )
-    if testdata != None:
-        fail(
-            "iree_hal_cts_test_suite does not consume compiler testdata " +
-            "sources; pass prebuilt registration libraries via testdata_libs",
+    for format_name, config in executable_formats.items():
+        iree_hal_cts_testdata(
+            format_name = format_name,
+            target_device = config["target_device"],
+            identifier = config["identifier"],
+            backend_name = config["backend_name"],
+            format_string = config["format_string"],
+            testdata = testdata,
+            flags = config.get("flags", []),
+            flag_values = flag_values,
+            cmake_format_variant_values = config.get("cmake_format_variant_values", []),
+            testonly = testonly,
+            **kwargs
         )
 
     iree_runtime_hal_cts_test_suite(
         backends = backends_lib,
         testdata_libs = testdata_libs,
+        name = name,
+        args = args,
+        resource_group = resource_group,
+        tags = tags,
+        testonly = testonly,
+        **kwargs
+    )
+
+def iree_hal_remote_cts_test_suite(
+        source_backend_name,
+        source_backends_lib,
+        executable_formats = {},
+        testdata_libs = [],
+        testdata = None,
+        flag_values = {},
+        name = "remote",
+        args = [],
+        resource_group = None,
+        tags = [],
+        testonly = True,
+        **kwargs):
+    """Generates remote-loopback CTS tests for a concrete HAL backend.
+
+    Args:
+      source_backend_name: Concrete backend name wrapped by remote loopback.
+      source_backends_lib: Concrete backend registration library.
+      executable_formats: Optional compiler-backed format descriptions.
+      testdata_libs: Prebuilt executable payload registration libraries.
+      testdata: Compiler input source label used for format registration stubs.
+      flag_values: Compiler flag placeholders forwarded to testdata stubs.
+      name: Prefix for generated remote test targets.
+      args: Runtime arguments passed to generated tests.
+      resource_group: Resource group used to serialize generated tests.
+      tags: Tags applied to generated tests.
+      testonly: Whether generated targets are test-only.
+      **kwargs: Common Bazel attributes forwarded to generated targets.
+    """
+    if not name:
+        fail("iree_hal_remote_cts_test_suite: name must be non-empty")
+
+    adapter_backends_lib = "%s_backends" % name
+    iree_runtime_cc_library(
+        name = adapter_backends_lib,
+        testonly = testonly,
+        deps = [
+            source_backends_lib,
+            "//runtime/src/iree/hal/remote/cts:loopback_adapter",
+        ],
+        alwayslink = True,
+    )
+
+    remote_backend_name = "remote_%s" % source_backend_name
+    remote_args = list(args) + [
+        "--cts_backend_filter=%s" % remote_backend_name,
+    ]
+    remote_tags = list(tags) + [
+        "driver=remote",
+        "wrapped-driver=%s" % source_backend_name,
+    ]
+
+    iree_hal_cts_test_suite(
+        backends_lib = ":%s" % adapter_backends_lib,
+        executable_formats = executable_formats,
+        testdata_libs = testdata_libs,
+        testdata = testdata,
+        flag_values = flag_values,
+        name = name,
+        args = remote_args,
+        resource_group = resource_group,
+        tags = remote_tags,
+        testonly = testonly,
         **kwargs
     )

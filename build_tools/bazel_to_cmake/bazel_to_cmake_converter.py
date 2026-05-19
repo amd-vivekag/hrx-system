@@ -2477,6 +2477,77 @@ class BuildFileFunctions(object):
         )
         self._emit_platform_guard_end(target_compatible_with)
 
+    def iree_hal_remote_cts_test_suite(
+        self,
+        source_backend_name,
+        source_backends_lib,
+        executable_formats=None,
+        testdata_libs=None,
+        testdata=None,
+        flag_values=None,
+        name="remote",
+        args=None,
+        resource_group=None,
+        tags=None,
+        testonly=None,
+        target_compatible_with=None,
+        **kwargs,
+    ):
+        if not resource_group and tags:
+            for tag in tags:
+                if tag.startswith("resource_group:"):
+                    resource_group = tag[len("resource_group:") :]
+                    break
+
+        _testdata_libs = list(testdata_libs or [])
+        if executable_formats:
+            for format_name, config in executable_formats.items():
+                self._iree_hal_cts_testdata(
+                    format_name=format_name,
+                    target_device=config["target_device"],
+                    identifier=config["identifier"],
+                    backend_name=config["backend_name"],
+                    format_string=config["format_string"],
+                    testdata=testdata,
+                    flag_values=flag_values,
+                    flags=config.get("flags"),
+                    target_compatible_with=target_compatible_with,
+                )
+                _testdata_libs.append(f":testdata_{format_name}_lib")
+
+        source_backend_name_block = self._convert_string_arg_block(
+            "SOURCE_BACKEND_NAME", source_backend_name, quote=False
+        )
+        source_backends_block = self._convert_target_list_block(
+            "SOURCE_BACKENDS_LIB",
+            [source_backends_lib] if source_backends_lib else None,
+        )
+        testdata_libs_block = self._convert_target_list_block(
+            "TESTDATA_LIBS", _testdata_libs if _testdata_libs else None
+        )
+        name_block = self._convert_string_arg_block("NAME", name, quote=False)
+        args_block = self._convert_string_list_block("ARGS", args)
+        labels_block = self._convert_string_list_block("LABELS", tags)
+        resource_group_block = self._convert_string_arg_block(
+            "RESOURCE_GROUP", resource_group, quote=False
+        )
+        testonly_block = self._convert_option_block("TESTONLY", testonly)
+
+        self._emit_platform_guard_begin(target_compatible_with)
+        self._converter.body += (
+            f"iree_hal_remote_cts_test_suite(\n"
+            f"{source_backend_name_block}"
+            f"{source_backends_block}"
+            f"{testdata_libs_block}"
+            f"{name_block}"
+            f"{args_block}"
+            f"{labels_block}"
+            f"{resource_group_block}"
+            f"{testonly_block}"
+            f")\n\n"
+        )
+        self._emit_platform_guard_end(target_compatible_with)
+
     def iree_flatbuffer_c_library(
         self,
         name,

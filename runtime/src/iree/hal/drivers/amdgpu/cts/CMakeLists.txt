@@ -73,6 +73,8 @@ iree_hal_cts_test_suite(
   TESTDATA_LIBS
     ::testdata_amdgpu
   LABELS
+    "driver=amdgpu"
+    "requires-gpu-amd"
     "iree-build-requirement=runtime.hal.amdgpu"
     "iree-run-requirement=runtime.resource.amd_gpu"
     "runtime-resource=amd-gpu"
@@ -80,5 +82,18 @@ iree_hal_cts_test_suite(
     iree-hal-drivers-amdgpu-tests
 )
 endif()
+
+iree_hal_remote_cts_test_suite(
+  SOURCE_BACKEND_NAME
+    amdgpu
+  SOURCE_BACKENDS_LIB
+    ::backends
+  TESTDATA_LIBS
+    ::testdata_amdgpu
+  NAME
+    remote
+  LABELS
+    "requires-gpu-amd"
+)
 
 ### BAZEL_TO_CMAKE_PRESERVES_ALL_CONTENT_BELOW_THIS_LINE ###

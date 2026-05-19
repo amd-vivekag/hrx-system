@@ -9,6 +9,8 @@
 load(
     "//build_tools/bazel:iree_hal_cts_test_suite.bzl",
     "iree_hal_cts_test_suite",
+    "iree_hal_cts_testdata",
+    "iree_hal_remote_cts_test_suite",
 )
 load("//runtime/build_tools/bazel:cc.bzl", "iree_runtime_cc_library")
 
@@ -32,14 +34,51 @@ iree_runtime_cc_library(
     alwayslink = True,
 )
 
+iree_hal_cts_testdata(
+    backend_name = "cuda",
+    format_name = "cuda",
+    format_string = '"PTXE"',
+    identifier = "iree_cts_testdata_cuda",
+    target_device = "cuda",
+    testdata = "//runtime/src/iree/hal/cts/testdata:executable_srcs",
+)
+
 iree_hal_cts_test_suite(
     name = "graph",
     args = ["--cuda_use_streams=false"],
     backends_lib = ":backends",
+    tags = [
+        "driver=cuda",
+        "requires-gpu-nvidia",
+    ],
+)
+
+iree_hal_remote_cts_test_suite(
+    name = "remote_graph",
+    args = ["--cuda_use_streams=false"],
+    source_backend_name = "cuda",
+    source_backends_lib = ":backends",
+    tags = [
+        "requires-gpu-nvidia",
+    ],
 )
 
 iree_hal_cts_test_suite(
     name = "stream",
     args = ["--cuda_use_streams=true"],
     backends_lib = ":backends",
+    tags = [
+        "driver=cuda",
+        "requires-gpu-nvidia",
+    ],
+)
+
+iree_hal_remote_cts_test_suite(
+    name = "remote_stream",
+    args = ["--cuda_use_streams=true"],
+    source_backend_name = "cuda",
+    source_backends_lib = ":backends",
+    tags = [
+        "requires-gpu-nvidia",
+    ],
 )

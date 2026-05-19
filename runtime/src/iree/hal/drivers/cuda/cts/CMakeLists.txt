@@ -28,6 +28,23 @@ iree_cc_library(
 endif()
 
 if(IREE_HAL_DRIVER_CUDA)
+iree_hal_cts_testdata(
+  FORMAT_NAME
+    cuda
+  TARGET_DEVICE
+    "cuda"
+  IDENTIFIER
+    "iree_cts_testdata_cuda"
+  BACKEND_NAME
+    "cuda"
+  FORMAT_STRING
+    [=["PTXE"]=]
+  TESTDATA_DIR
+    "${PROJECT_SOURCE_DIR}/runtime/src/iree/hal/cts/testdata"
+)
+endif()
+
+if(IREE_HAL_DRIVER_CUDA)
 iree_hal_cts_test_suite(
   BACKENDS_LIB
     ::backends
@@ -36,6 +53,8 @@ iree_hal_cts_test_suite(
   ARGS
     "--cuda_use_streams=false"
   LABELS
+    "driver=cuda"
+    "requires-gpu-nvidia"
     "iree-build-requirement=runtime.hal.cuda"
     "iree-run-requirement=runtime.resource.nvidia_gpu"
     "runtime-resource=nvidia-gpu"
@@ -43,6 +62,19 @@ iree_hal_cts_test_suite(
     iree-hal-drivers-cuda-tests
 )
 endif()
+
+iree_hal_remote_cts_test_suite(
+  SOURCE_BACKEND_NAME
+    cuda
+  SOURCE_BACKENDS_LIB
+    ::backends
+  NAME
+    remote_graph
+  ARGS
+    "--cuda_use_streams=false"
+  LABELS
+    "requires-gpu-nvidia"
+)
 
 if(IREE_HAL_DRIVER_CUDA)
 iree_hal_cts_test_suite(
@@ -53,6 +85,8 @@ iree_hal_cts_test_suite(
   ARGS
     "--cuda_use_streams=true"
   LABELS
+    "driver=cuda"
+    "requires-gpu-nvidia"
     "iree-build-requirement=runtime.hal.cuda"
     "iree-run-requirement=runtime.resource.nvidia_gpu"
     "runtime-resource=nvidia-gpu"
@@ -60,5 +94,18 @@ iree_hal_cts_test_suite(
     iree-hal-drivers-cuda-tests
 )
 endif()
+
+iree_hal_remote_cts_test_suite(
+  SOURCE_BACKEND_NAME
+    cuda
+  SOURCE_BACKENDS_LIB
+    ::backends
+  NAME
+    remote_stream
+  ARGS
+    "--cuda_use_streams=true"
+  LABELS
+    "requires-gpu-nvidia"
+)
 
 ### BAZEL_TO_CMAKE_PRESERVES_ALL_CONTENT_BELOW_THIS_LINE ###

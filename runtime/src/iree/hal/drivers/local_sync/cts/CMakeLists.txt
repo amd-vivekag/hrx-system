@@ -23,9 +23,53 @@ iree_cc_library(
   PUBLIC
 )
 
+iree_hal_cts_testdata(
+  FORMAT_NAME
+    llvm_cpu
+  TARGET_DEVICE
+    "local"
+  IDENTIFIER
+    "iree_cts_testdata_llvm_cpu"
+  BACKEND_NAME
+    "local_sync"
+  FORMAT_STRING
+    [=["embedded-elf-" IREE_ARCH]=]
+  TESTDATA_DIR
+    "${PROJECT_SOURCE_DIR}/runtime/src/iree/hal/cts/testdata"
+  FLAGS
+    "--iree-hal-local-target-device-backends=llvm-cpu"
+    "--iree-llvmcpu-target-cpu=generic"
+)
+
+iree_hal_cts_testdata(
+  FORMAT_NAME
+    vmvx
+  TARGET_DEVICE
+    "local"
+  IDENTIFIER
+    "iree_cts_testdata_vmvx"
+  BACKEND_NAME
+    "local_sync"
+  FORMAT_STRING
+    [=["vmvx-bytecode-fb"]=]
+  TESTDATA_DIR
+    "${PROJECT_SOURCE_DIR}/runtime/src/iree/hal/cts/testdata"
+  FLAGS
+    "--iree-hal-local-target-device-backends=vmvx"
+)
+
 iree_hal_cts_test_suite(
   BACKENDS_LIB
     ::backends
+)
+
+iree_hal_remote_cts_test_suite(
+  SOURCE_BACKEND_NAME
+    local_sync
+  SOURCE_BACKENDS_LIB
+    ::backends
+  NAME
+    remote
 )
 
 ### BAZEL_TO_CMAKE_PRESERVES_ALL_CONTENT_BELOW_THIS_LINE ###
