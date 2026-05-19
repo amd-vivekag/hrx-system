@@ -306,8 +306,12 @@ function(iree_cc_library)
     _iree_cc_library_add_object_deps(${_NAME} ${_RULE_DEPS})
 
     # INTERFACE library propagates objects and link dependencies to consumers.
+    # The object library target gives generated build systems an ordering edge
+    # and usage requirements; $<TARGET_OBJECTS> carries the actual object files
+    # into transitive consumers that need Bazel-style alwayslink behavior.
     target_link_libraries(${_NAME}
       INTERFACE
+        ${_OBJECTS_NAME}
         $<TARGET_OBJECTS:${_OBJECTS_NAME}>
         ${_RULE_DEPS}
         ${IREE_THREADS_DEPS}
