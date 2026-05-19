@@ -24,7 +24,9 @@
 
 #if defined(IREE_PLATFORM_WINDOWS)
 #include <io.h>
+#include <sys/stat.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif  // IREE_PLATFORM_WINDOWS
 
@@ -176,6 +178,21 @@ static iree_status_t iree_hal_platform_fd_pwrite(
 
 #endif  // IREE_PLATFORM_WINDOWS
 
+static uint64_t iree_hal_platform_fd_query_length(int fd) {
+#if defined(IREE_PLATFORM_WINDOWS)
+  struct __stat64 file_stat = {0};
+  if (_fstat64(fd, &file_stat) == -1 || file_stat.st_size < 0) {
+    return 0;
+  }
+#else
+  struct stat file_stat = {0};
+  if (fstat(fd, &file_stat) == -1 || file_stat.st_size < 0) {
+    return 0;
+  }
+#endif  // IREE_PLATFORM_WINDOWS
+  return (uint64_t)file_stat.st_size;
+}
+
 #if defined(IREE_ASYNC_HAVE_FD) || defined(IREE_ASYNC_HAVE_WIN32_HANDLE)
 // Duplicates |fd| for async I/O ownership transfer.
 static iree_status_t iree_hal_platform_fd_dup_for_async(
@@ -303,7 +320,7 @@ IREE_API_EXPORT iree_status_t iree_hal_fd_file_from_handle(
   file->handle = handle;
   iree_io_file_handle_retain(file->handle);
   file->fd = fd;
-  file->length = 0;
+  file->length = iree_hal_platform_fd_query_length(fd);
 
   iree_status_t status = iree_ok_status();
 

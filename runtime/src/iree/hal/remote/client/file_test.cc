@@ -101,7 +101,7 @@ TEST(RemoteClientFileTest, ImportsAsyncFileHandle) {
   EXPECT_TRUE(iree_hal_remote_client_file_isa(file));
   EXPECT_EQ(iree_hal_file_allowed_access(file),
             IREE_HAL_MEMORY_ACCESS_READ | IREE_HAL_MEMORY_ACCESS_WRITE);
-  EXPECT_EQ(iree_hal_file_length(file), 0u);
+  EXPECT_EQ(iree_hal_file_length(file), sizeof(contents));
   EXPECT_EQ(iree_hal_file_storage_buffer(file), nullptr);
   EXPECT_NE(iree_hal_file_async_handle(file), nullptr);
   EXPECT_FALSE(iree_hal_file_supports_synchronous_io(file));
@@ -111,7 +111,7 @@ TEST(RemoteClientFileTest, ImportsAsyncFileHandle) {
   EXPECT_EQ(view.kind, IREE_HAL_REMOTE_CLIENT_FILE_KIND_ASYNC_FILE);
   EXPECT_EQ(view.access,
             IREE_HAL_MEMORY_ACCESS_READ | IREE_HAL_MEMORY_ACCESS_WRITE);
-  EXPECT_EQ(view.length, 0u);
+  EXPECT_EQ(view.length, sizeof(contents));
   EXPECT_EQ(view.host_allocation.data, nullptr);
   EXPECT_EQ(view.host_allocation.data_length, 0u);
   EXPECT_EQ(view.async_file, iree_hal_file_async_handle(file));
