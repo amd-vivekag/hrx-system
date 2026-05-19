@@ -389,8 +389,9 @@ iree_status_t iree_async_io_uring_register_relay(
     return status;
   }
 
-  // Wake the poll thread to submit the SQE. Do not call ring_submit() here:
-  // SINGLE_ISSUER rings are enabled and entered only by the poll thread.
+  // Wake the poll thread to flush the pending SQE. Relays may be registered
+  // before the ring is enabled or from non-poll threads after SINGLE_ISSUER is
+  // bound; only poll() may call io_uring_enter safely.
   iree_async_proactor_wake(&proactor->base);
 
   // The FUTEX_WAIT (or POLL_ADD) is now in-flight. Track it so the
@@ -460,9 +461,9 @@ void iree_async_io_uring_unregister_relay(
     sqe->user_data = iree_io_uring_internal_encode(IREE_IO_URING_TAG_CANCEL, 0);
     iree_io_uring_ring_sq_unlock(&proactor->ring);
 
-    // Wake the poll thread to submit the cancellation SQE. Do not call
-    // ring_submit() here: SINGLE_ISSUER rings are entered only by the poll
-    // thread.
+    // Wake the poll thread to submit the cancel/remove SQE. Calling
+    // io_uring_enter here can violate SINGLE_ISSUER and can also race a ring
+    // that has not been enabled by poll() yet.
     iree_async_proactor_wake(&proactor->base);
   } else {
     iree_io_uring_ring_sq_unlock(&proactor->ring);
