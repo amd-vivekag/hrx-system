@@ -25,6 +25,8 @@ extern "C" {
 // Only supports file handles of IREE_IO_FILE_HANDLE_TYPE_FD.
 // File handles are stateless and each host file opened from one may see
 // different versions of the file depending on the platform and file type.
+// The returned HAL file reports length 0 to indicate that the accessible range
+// is unknown: importing never synchronously stats the descriptor.
 //
 // If |proactor| is non-NULL and |handle| was opened with
 // IREE_IO_FILE_MODE_ASYNC, the descriptor-backed platform handle is duplicated

@@ -149,6 +149,7 @@ static iree_status_t iree_hal_amdgpu_host_queue_validate_file_range(
   IREE_RETURN_IF_ERROR(iree_hal_amdgpu_host_queue_cast_file_offset(
       file_offset, length, out_device_offset));
   const uint64_t file_length = iree_hal_file_length(file);
+  if (file_length == 0) return iree_ok_status();
   if (IREE_UNLIKELY(file_offset > file_length ||
                     (uint64_t)length > file_length - file_offset)) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,

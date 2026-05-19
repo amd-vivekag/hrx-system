@@ -107,8 +107,10 @@ IREE_API_EXPORT void iree_hal_file_release(iree_hal_file_t* file);
 IREE_API_EXPORT iree_hal_memory_access_t
 iree_hal_file_allowed_access(iree_hal_file_t* file);
 
-// Returns the total accessible range of the file.
-// This may be a portion of the original file backing this handle.
+// Returns the total accessible range of the file, or 0 if unknown.
+// This may be a portion of the original file backing this handle. Queue
+// implementations must treat 0 as unknown rather than empty when the operation
+// length is nonzero and defer range validation to the backing file I/O path.
 IREE_API_EXPORT uint64_t iree_hal_file_length(iree_hal_file_t* file);
 
 // Returns an optional device-accessible storage buffer representing the file.

@@ -20,7 +20,6 @@
 #define _GNU_SOURCE
 
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 
 #if defined(IREE_PLATFORM_WINDOWS)
@@ -30,29 +29,6 @@
 #endif  // IREE_PLATFORM_WINDOWS
 
 #if defined(IREE_PLATFORM_WINDOWS)
-
-// Returns the allowed access and length in bytes of the file descriptor.
-// Returns 0 if the file descriptor has no length (a /proc stream, etc).
-static iree_status_t iree_hal_platform_fd_stat(
-    int fd, iree_hal_memory_access_t* out_allowed_access,
-    uint64_t* out_length) {
-  IREE_ASSERT_ARGUMENT(out_allowed_access);
-  IREE_ASSERT_ARGUMENT(out_length);
-  *out_allowed_access = IREE_HAL_MEMORY_ACCESS_NONE;
-  *out_length = 0;
-
-  struct _stat64 buffer = {0};
-  if (_fstat64(fd, &buffer) == -1) {
-    return iree_make_status(iree_status_code_from_errno(errno),
-                            "unable to stat file descriptor length");
-  }
-
-  *out_allowed_access =
-      ((buffer.st_mode & _S_IREAD) ? IREE_HAL_MEMORY_ACCESS_READ : 0) |
-      ((buffer.st_mode & _S_IWRITE) ? IREE_HAL_MEMORY_ACCESS_WRITE : 0);
-  *out_length = (uint64_t)buffer.st_size;
-  return iree_ok_status();
-}
 
 static iree_status_t iree_hal_platform_win32_initialize_overlapped(
     uint64_t offset, OVERLAPPED* out_overlapped) {
@@ -156,29 +132,6 @@ static iree_status_t iree_hal_platform_fd_pwrite(
 
 #else
 
-// Returns the allowed access and length in bytes of the file descriptor.
-// Returns 0 if the file descriptor has no length (a /proc stream, etc).
-static iree_status_t iree_hal_platform_fd_stat(
-    int fd, iree_hal_memory_access_t* out_allowed_access,
-    uint64_t* out_length) {
-  IREE_ASSERT_ARGUMENT(out_allowed_access);
-  IREE_ASSERT_ARGUMENT(out_length);
-  *out_allowed_access = IREE_HAL_MEMORY_ACCESS_NONE;
-  *out_length = 0;
-
-  struct stat buffer = {0};
-  if (fstat(fd, &buffer) == -1) {
-    return iree_make_status(iree_status_code_from_errno(errno),
-                            "unable to stat file descriptor length");
-  }
-
-  *out_allowed_access =
-      ((buffer.st_mode & S_IRUSR) ? IREE_HAL_MEMORY_ACCESS_READ : 0) |
-      ((buffer.st_mode & S_IWUSR) ? IREE_HAL_MEMORY_ACCESS_WRITE : 0);
-  *out_length = (uint64_t)buffer.st_size;
-  return iree_ok_status();
-}
-
 static iree_status_t iree_hal_platform_fd_pread(
     int fd, void* buffer, iree_host_size_t count, uint64_t offset,
     iree_host_size_t* out_bytes_read) {
@@ -277,7 +230,7 @@ typedef struct iree_hal_fd_file_t {
   // Note that this descriptor may be shared with multiple threads and all
   // operations we perform against it must be stateless.
   int fd;
-  // Total file (stream) length in bytes as queried on creation.
+  // Total file length in bytes, or 0 when unknown.
   uint64_t length;
   // Proactor-managed async file handle created at construction from a
   // duplicated fd. NULL if no proactor was provided at creation time.
@@ -310,12 +263,18 @@ IREE_API_EXPORT iree_status_t iree_hal_fd_file_from_handle(
 
   IREE_TRACE_ZONE_BEGIN(z0);
 
-  // Query the file length. This also acts as a quick check that the file
-  // descriptor is accessible.
+  // Use the access declared by the handle. Importing a descriptor must not
+  // synchronously probe metadata; the descriptor owner is responsible for
+  // declaring the usable rights accurately.
+  const iree_io_file_access_t handle_access =
+      iree_io_file_handle_access(handle);
   iree_hal_memory_access_t allowed_access = IREE_HAL_MEMORY_ACCESS_NONE;
-  uint64_t length = 0;
-  IREE_RETURN_AND_END_ZONE_IF_ERROR(
-      z0, iree_hal_platform_fd_stat(fd, &allowed_access, &length));
+  if (iree_all_bits_set(handle_access, IREE_IO_FILE_ACCESS_READ)) {
+    allowed_access |= IREE_HAL_MEMORY_ACCESS_READ;
+  }
+  if (iree_all_bits_set(handle_access, IREE_IO_FILE_ACCESS_WRITE)) {
+    allowed_access |= IREE_HAL_MEMORY_ACCESS_WRITE;
+  }
 
   // Verify that the requested access can be satisfied.
   if (iree_all_bits_set(access, IREE_HAL_MEMORY_ACCESS_READ) &&
@@ -344,7 +303,7 @@ IREE_API_EXPORT iree_status_t iree_hal_fd_file_from_handle(
   file->handle = handle;
   iree_io_file_handle_retain(file->handle);
   file->fd = fd;
-  file->length = length;
+  file->length = 0;
 
   iree_status_t status = iree_ok_status();
 
