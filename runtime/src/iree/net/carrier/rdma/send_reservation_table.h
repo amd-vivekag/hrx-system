@@ -4,12 +4,13 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// Fixed send-buffer reservation table for RDMA begin_send/commit_send.
+// Send-buffer reservation table for RDMA begin_send/commit_send.
 //
 // begin_send() hands callers writable bytes from an RDMA-registered staging
 // pool. This table owns those leases between begin_send() and commit_send() or
 // abort_send(), returning generation-checked handles that fit in the generic
-// carrier send handle. No memory is allocated after initialization.
+// carrier send handle. Callers may reserve additional capacity before acquiring
+// new handles; existing handles stay valid because slot indexes are preserved.
 
 #ifndef IREE_NET_CARRIER_RDMA_SEND_RESERVATION_TABLE_H_
 #define IREE_NET_CARRIER_RDMA_SEND_RESERVATION_TABLE_H_
@@ -80,6 +81,14 @@ iree_net_rdma_send_reservation_table_available_capacity(
 // Returns the number of committed reservations waiting to be posted.
 IREE_API_EXPORT uint32_t iree_net_rdma_send_reservation_table_pending_count(
     const iree_net_rdma_send_reservation_table_t* table);
+
+// Ensures |table| has at least |minimum_capacity| reservation slots.
+//
+// Existing handles remain valid because slot indexes are preserved. New slots
+// are appended to the free list.
+IREE_API_EXPORT iree_status_t
+iree_net_rdma_send_reservation_table_reserve_capacity(
+    iree_net_rdma_send_reservation_table_t* table, uint32_t minimum_capacity);
 
 // Acquires one reservation slot and transfers |buffer_lease| into it.
 //

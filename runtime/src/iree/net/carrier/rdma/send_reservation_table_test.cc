@@ -163,6 +163,44 @@ TEST_F(SendReservationTableTest, CommitConsumesCallerHandle) {
   iree_async_buffer_lease_release(&reservation.buffer_lease);
 }
 
+TEST_F(SendReservationTableTest, ReserveCapacityPreservesActiveHandles) {
+  IREE_ASSERT_OK(Initialize(1));
+
+  uint32_t release_count = 0;
+  iree_async_buffer_lease_t first_lease = MakeLease(&release_count);
+  iree_net_carrier_send_handle_t first_handle = 0;
+  IREE_ASSERT_OK(iree_net_rdma_send_reservation_table_acquire(
+      &table_, &first_lease, /*byte_length=*/32, &first_handle));
+  IREE_ASSERT_OK(
+      iree_net_rdma_send_reservation_table_commit(&table_, first_handle));
+
+  IREE_ASSERT_OK(iree_net_rdma_send_reservation_table_reserve_capacity(
+      &table_, /*minimum_capacity=*/3));
+  EXPECT_EQ(3u, table_.capacity);
+  EXPECT_EQ(2u,
+            iree_net_rdma_send_reservation_table_available_capacity(&table_));
+  EXPECT_EQ(1u, iree_net_rdma_send_reservation_table_pending_count(&table_));
+
+  iree_async_buffer_lease_t second_lease = MakeLease(&release_count);
+  iree_net_carrier_send_handle_t second_handle = 0;
+  IREE_ASSERT_OK(iree_net_rdma_send_reservation_table_acquire(
+      &table_, &second_lease, /*byte_length=*/48, &second_handle));
+  EXPECT_NE(first_handle, second_handle);
+
+  iree_net_carrier_send_handle_t pending_handle = 0;
+  iree_net_rdma_send_reservation_t reservation;
+  IREE_ASSERT_OK(iree_net_rdma_send_reservation_table_resolve_pending_front(
+      &table_, &pending_handle, &reservation));
+  EXPECT_EQ(first_handle, pending_handle);
+  EXPECT_EQ(32u, reservation.byte_length);
+  iree_async_buffer_lease_release(&reservation.buffer_lease);
+
+  IREE_ASSERT_OK(iree_net_rdma_send_reservation_table_resolve(
+      &table_, second_handle, &reservation));
+  EXPECT_EQ(48u, reservation.byte_length);
+  iree_async_buffer_lease_release(&reservation.buffer_lease);
+}
+
 TEST_F(SendReservationTableTest, AbortAllReleasesAllLeases) {
   IREE_ASSERT_OK(Initialize(3));
 
@@ -283,6 +321,9 @@ TEST_F(SendReservationTableTest, RejectsInvalidArguments) {
                         iree_net_rdma_send_reservation_table_acquire(
                             &table_, &lease,
                             /*byte_length=*/32, nullptr));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        iree_net_rdma_send_reservation_table_reserve_capacity(
+                            nullptr, /*minimum_capacity=*/1));
 
   iree_net_rdma_send_reservation_t reservation;
   IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,

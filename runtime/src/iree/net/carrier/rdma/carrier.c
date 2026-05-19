@@ -37,6 +37,14 @@ enum iree_net_rdma_carrier_flag_bits_e {
   IREE_NET_RDMA_CARRIER_FLAG_CREDIT_WAKE_TIMER_IN_FLIGHT = 1u << 6,
 };
 
+typedef struct iree_net_rdma_send_staging_pool_t {
+  // RDMA-registered buffer pool supplying staged two-sided SEND bytes.
+  iree_async_buffer_pool_t* buffer_pool;
+
+  // Next staging pool in carrier-owned growth list.
+  struct iree_net_rdma_send_staging_pool_t* next;
+} iree_net_rdma_send_staging_pool_t;
+
 struct iree_net_rdma_carrier_t {
   // Base carrier; must be first for upcasting.
   iree_net_carrier_t base;
@@ -59,8 +67,11 @@ struct iree_net_rdma_carrier_t {
   // Opaque user data passed to deactivate_callback.
   void* deactivate_user_data;
 
-  // Owned RDMA-registered pool for staging non-RDMA CPU send spans.
-  iree_async_buffer_pool_t* send_staging_pool;
+  // Owned RDMA-registered pools for staging non-RDMA CPU send spans.
+  iree_net_rdma_send_staging_pool_t* send_staging_pools;
+
+  // Number of buffers across all send_staging_pools.
+  uint32_t send_staging_buffer_count;
 
   // Reservations of staging-pool leases between begin_send and commit/abort.
   iree_net_rdma_send_reservation_table_t send_reservation_table;
@@ -123,6 +134,9 @@ struct iree_net_rdma_carrier_t {
 static const iree_net_carrier_vtable_t iree_net_rdma_carrier_vtable;
 
 static iree_status_t iree_net_rdma_carrier_arm_credit_wake_locked(
+    iree_net_rdma_carrier_t* carrier);
+
+static iree_status_t iree_net_rdma_carrier_grow_send_staging_locked(
     iree_net_rdma_carrier_t* carrier);
 
 static iree_status_t
@@ -957,6 +971,19 @@ static void iree_net_rdma_carrier_on_recv_completions(
   }
 }
 
+static void iree_net_rdma_carrier_free_send_staging_pools(
+    iree_net_rdma_carrier_t* carrier) {
+  iree_net_rdma_send_staging_pool_t* pool = carrier->send_staging_pools;
+  while (pool) {
+    iree_net_rdma_send_staging_pool_t* next = pool->next;
+    iree_async_buffer_pool_free(pool->buffer_pool);
+    iree_allocator_free(carrier->base.host_allocator, pool);
+    pool = next;
+  }
+  carrier->send_staging_pools = NULL;
+  carrier->send_staging_buffer_count = 0;
+}
+
 static void iree_net_rdma_carrier_destroy(iree_net_carrier_t* base_carrier) {
   iree_net_rdma_carrier_t* carrier =
       iree_net_rdma_carrier_from_base(base_carrier);
@@ -970,7 +997,7 @@ static void iree_net_rdma_carrier_destroy(iree_net_carrier_t* base_carrier) {
                        IREE_NET_RDMA_CARRIER_FLAG_OWNS_RECV_POOL)) {
     iree_async_buffer_pool_free(carrier->recv_pool);
   }
-  iree_async_buffer_pool_free(carrier->send_staging_pool);
+  iree_net_rdma_carrier_free_send_staging_pools(carrier);
   iree_net_rdma_credit_memory_release(carrier->credit_grant_memory);
   iree_net_rdma_credit_memory_release(carrier->credit_memory);
   iree_net_rdma_completion_queue_release(carrier->recv_completion_queue);
@@ -1105,13 +1132,6 @@ static iree_net_carrier_send_budget_t iree_net_rdma_carrier_query_send_budget(
         IREE_NET_RDMA_SEND_WINDOW_ACQUIRE_FLAG_REMOTE_RECV_CREDIT);
   }
   iree_slim_mutex_unlock(&carrier->queue_mutex);
-  if (carrier->send_staging_pool) {
-    iree_host_size_t staging_available =
-        iree_async_buffer_pool_available(carrier->send_staging_pool);
-    if (staging_available < budget.slots) {
-      budget.slots = (uint32_t)staging_available;
-    }
-  }
   return budget;
 }
 
@@ -1233,6 +1253,37 @@ static iree_status_t iree_net_rdma_carrier_validate_staging_source_span(
   return iree_ok_status();
 }
 
+static iree_status_t iree_net_rdma_carrier_acquire_send_staging_buffer_locked(
+    iree_net_rdma_carrier_t* carrier, iree_async_buffer_lease_t* out_lease) {
+  memset(out_lease, 0, sizeof(*out_lease));
+  iree_status_t status = iree_ok_status();
+  bool acquired = false;
+  for (iree_net_rdma_send_staging_pool_t* pool = carrier->send_staging_pools;
+       pool && !acquired && iree_status_is_ok(status); pool = pool->next) {
+    if (iree_async_buffer_pool_available(pool->buffer_pool) == 0) continue;
+    status = iree_async_buffer_pool_acquire(pool->buffer_pool, out_lease);
+    acquired = iree_status_is_ok(status);
+  }
+  if (iree_status_is_ok(status) && !acquired) {
+    status = iree_net_rdma_carrier_grow_send_staging_locked(carrier);
+    if (iree_status_is_ok(status)) {
+      status = iree_async_buffer_pool_acquire(
+          carrier->send_staging_pools->buffer_pool, out_lease);
+    }
+  }
+  return status;
+}
+
+static iree_status_t iree_net_rdma_carrier_acquire_send_staging_buffer(
+    iree_net_rdma_carrier_t* carrier, iree_async_buffer_lease_t* out_lease) {
+  iree_slim_mutex_lock(&carrier->queue_mutex);
+  iree_status_t status =
+      iree_net_rdma_carrier_acquire_send_staging_buffer_locked(carrier,
+                                                               out_lease);
+  iree_slim_mutex_unlock(&carrier->queue_mutex);
+  return status;
+}
+
 static iree_status_t iree_net_rdma_carrier_stage_send_data(
     iree_net_rdma_carrier_t* carrier, iree_async_span_list_t spans,
     iree_host_size_t total_length, iree_async_buffer_lease_t* out_lease,
@@ -1241,15 +1292,14 @@ static iree_status_t iree_net_rdma_carrier_stage_send_data(
   memset(out_scatter_gather_entry, 0, sizeof(*out_scatter_gather_entry));
 
   iree_status_t status = iree_ok_status();
-  if (!carrier->send_staging_pool) {
+  if (!carrier->send_staging_pools) {
     status = iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                               "RDMA send staging pool is not available");
   }
 
   iree_host_size_t buffer_size = 0;
   if (iree_status_is_ok(status)) {
-    buffer_size =
-        iree_async_buffer_pool_buffer_size(carrier->send_staging_pool);
+    buffer_size = carrier->options.send_staging_buffer_size;
     if (total_length > buffer_size) {
       status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                                 "send payload size %" PRIhsz
@@ -1267,7 +1317,7 @@ static iree_status_t iree_net_rdma_carrier_stage_send_data(
   iree_async_buffer_lease_t lease;
   memset(&lease, 0, sizeof(lease));
   if (iree_status_is_ok(status)) {
-    status = iree_async_buffer_pool_acquire(carrier->send_staging_pool, &lease);
+    status = iree_net_rdma_carrier_acquire_send_staging_buffer(carrier, &lease);
   }
 
   if (iree_status_is_ok(status)) {
@@ -1652,8 +1702,7 @@ static iree_status_t iree_net_rdma_carrier_begin_send(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "empty sends are not allowed");
   }
-  iree_host_size_t buffer_size =
-      iree_async_buffer_pool_buffer_size(carrier->send_staging_pool);
+  iree_host_size_t buffer_size = carrier->options.send_staging_buffer_size;
   if (size > buffer_size) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "send payload size %" PRIhsz
@@ -1665,25 +1714,26 @@ static iree_status_t iree_net_rdma_carrier_begin_send(
 
   iree_async_buffer_lease_t lease;
   memset(&lease, 0, sizeof(lease));
-  iree_status_t status =
-      iree_async_buffer_pool_acquire(carrier->send_staging_pool, &lease);
+  iree_status_t status = iree_ok_status();
   void* buffer_ptr = NULL;
-  if (iree_status_is_ok(status)) {
-    iree_slim_mutex_lock(&carrier->queue_mutex);
-    if (iree_net_carrier_state(base_carrier) != IREE_NET_CARRIER_STATE_ACTIVE) {
-      status = iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                                "carrier is not active");
-    }
-    if (iree_status_is_ok(status)) {
-      buffer_ptr = iree_async_span_ptr(lease.span);
-      status = iree_net_rdma_send_reservation_table_acquire(
-          &carrier->send_reservation_table, &lease, size, out_handle);
-    }
-    if (iree_status_is_ok(status)) {
-      iree_net_rdma_carrier_add_pending_operations(carrier, 1);
-    }
-    iree_slim_mutex_unlock(&carrier->queue_mutex);
+  iree_slim_mutex_lock(&carrier->queue_mutex);
+  if (iree_net_carrier_state(base_carrier) != IREE_NET_CARRIER_STATE_ACTIVE) {
+    status = iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                              "carrier is not active");
   }
+  if (iree_status_is_ok(status)) {
+    status = iree_net_rdma_carrier_acquire_send_staging_buffer_locked(carrier,
+                                                                      &lease);
+  }
+  if (iree_status_is_ok(status)) {
+    buffer_ptr = iree_async_span_ptr(lease.span);
+    status = iree_net_rdma_send_reservation_table_acquire(
+        &carrier->send_reservation_table, &lease, size, out_handle);
+  }
+  if (iree_status_is_ok(status)) {
+    iree_net_rdma_carrier_add_pending_operations(carrier, 1);
+  }
+  iree_slim_mutex_unlock(&carrier->queue_mutex);
   if (iree_status_is_ok(status)) {
     *out_ptr = buffer_ptr;
   } else {
@@ -2015,15 +2065,29 @@ static const iree_net_carrier_vtable_t iree_net_rdma_carrier_vtable = {
         iree_net_rdma_carrier_query_direct_write_budget,
 };
 
-static iree_status_t iree_net_rdma_carrier_create_send_staging_pool(
-    iree_net_rdma_carrier_t* carrier) {
+static iree_status_t iree_net_rdma_carrier_add_send_staging_pool(
+    iree_net_rdma_carrier_t* carrier, uint32_t buffer_count) {
+  if (buffer_count > UINT32_MAX - carrier->send_staging_buffer_count) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "RDMA send staging buffer count overflow");
+  }
+
+  iree_net_rdma_send_staging_pool_t* pool_node = NULL;
+  iree_status_t status = iree_allocator_malloc(
+      carrier->base.host_allocator, sizeof(*pool_node), (void**)&pool_node);
+  if (iree_status_is_ok(status)) {
+    memset(pool_node, 0, sizeof(*pool_node));
+  }
+
   iree_async_slab_options_t slab_options = iree_async_slab_options_default();
   slab_options.buffer_size = carrier->options.send_staging_buffer_size;
-  slab_options.buffer_count = carrier->options.send_queue_depth;
+  slab_options.buffer_count = buffer_count;
 
   iree_async_slab_t* slab = NULL;
-  iree_status_t status =
-      iree_async_slab_create(slab_options, carrier->base.host_allocator, &slab);
+  if (iree_status_is_ok(status)) {
+    status = iree_async_slab_create(slab_options, carrier->base.host_allocator,
+                                    &slab);
+  }
 
   iree_async_region_t* region = NULL;
   if (iree_status_is_ok(status)) {
@@ -2033,10 +2097,36 @@ static iree_status_t iree_net_rdma_carrier_create_send_staging_pool(
   }
   if (iree_status_is_ok(status)) {
     status = iree_async_buffer_pool_allocate(
-        region, carrier->base.host_allocator, &carrier->send_staging_pool);
+        region, carrier->base.host_allocator, &pool_node->buffer_pool);
+  }
+  if (iree_status_is_ok(status)) {
+    pool_node->next = carrier->send_staging_pools;
+    carrier->send_staging_pools = pool_node;
+    carrier->send_staging_buffer_count += buffer_count;
+    pool_node = NULL;
   }
   iree_async_region_release(region);
   iree_async_slab_release(slab);
+  if (pool_node) {
+    iree_async_buffer_pool_free(pool_node->buffer_pool);
+    iree_allocator_free(carrier->base.host_allocator, pool_node);
+  }
+  return status;
+}
+
+static iree_status_t iree_net_rdma_carrier_grow_send_staging_locked(
+    iree_net_rdma_carrier_t* carrier) {
+  uint32_t buffer_count = carrier->options.send_queue_depth;
+  if (buffer_count > UINT32_MAX - carrier->send_staging_buffer_count) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "RDMA send staging buffer count overflow");
+  }
+  uint32_t new_capacity = carrier->send_staging_buffer_count + buffer_count;
+  iree_status_t status = iree_net_rdma_send_reservation_table_reserve_capacity(
+      &carrier->send_reservation_table, new_capacity);
+  if (iree_status_is_ok(status)) {
+    status = iree_net_rdma_carrier_add_send_staging_pool(carrier, buffer_count);
+  }
   return status;
 }
 
@@ -2246,9 +2336,6 @@ IREE_API_EXPORT iree_status_t iree_net_rdma_carrier_create(
     carrier->options = params.options;
   }
 
-  if (iree_status_is_ok(status)) {
-    status = iree_net_rdma_carrier_create_send_staging_pool(carrier);
-  }
   if (iree_status_is_ok(status) && !carrier->recv_pool) {
     status = iree_net_rdma_carrier_create_recv_pool(carrier);
   }
@@ -2259,6 +2346,10 @@ IREE_API_EXPORT iree_status_t iree_net_rdma_carrier_create(
     status = iree_net_rdma_send_reservation_table_initialize(
         params.options.send_queue_depth, host_allocator,
         &carrier->send_reservation_table);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_net_rdma_carrier_add_send_staging_pool(
+        carrier, params.options.send_queue_depth);
   }
   if (iree_status_is_ok(status)) {
     status = iree_net_rdma_carrier_create_completion_queues(carrier);

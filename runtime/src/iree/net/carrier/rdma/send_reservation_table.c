@@ -190,6 +190,37 @@ IREE_API_EXPORT uint32_t iree_net_rdma_send_reservation_table_pending_count(
   return table ? table->pending_count : 0;
 }
 
+IREE_API_EXPORT iree_status_t
+iree_net_rdma_send_reservation_table_reserve_capacity(
+    iree_net_rdma_send_reservation_table_t* table, uint32_t minimum_capacity) {
+  if (!table || !table->slots) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "table must be initialized");
+  }
+  if (minimum_capacity <= table->capacity) return iree_ok_status();
+
+  iree_net_rdma_send_reservation_slot_t* new_slots = NULL;
+  iree_status_t status =
+      iree_allocator_malloc_array(table->host_allocator, minimum_capacity,
+                                  sizeof(*new_slots), (void**)&new_slots);
+  if (iree_status_is_ok(status)) {
+    memset(new_slots, 0, minimum_capacity * sizeof(*new_slots));
+    memcpy(new_slots, table->slots, table->capacity * sizeof(*table->slots));
+    for (uint32_t index = table->capacity; index < minimum_capacity; ++index) {
+      new_slots[index].generation = 1;
+      new_slots[index].next_free = table->free_head;
+      new_slots[index].next_pending =
+          IREE_NET_RDMA_SEND_RESERVATION_TABLE_INVALID_INDEX;
+      table->free_head = index;
+      ++table->available_capacity;
+    }
+    iree_allocator_free(table->host_allocator, table->slots);
+    table->slots = new_slots;
+    table->capacity = minimum_capacity;
+  }
+  return status;
+}
+
 IREE_API_EXPORT iree_status_t iree_net_rdma_send_reservation_table_acquire(
     iree_net_rdma_send_reservation_table_t* table,
     iree_async_buffer_lease_t* buffer_lease, iree_host_size_t byte_length,
