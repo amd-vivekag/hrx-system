@@ -72,6 +72,7 @@ iree_cc_library(
     "buffer_ring.c"
   DEPS
     ::defs
+    ::uring
     iree::base
     iree::base::internal
     iree::base::internal::memory
@@ -91,6 +92,7 @@ iree_cc_library(
     ::defs
     iree::base
     iree::base::internal
+    iree::base::threading
   PUBLIC
 )
 endif()
