@@ -13,6 +13,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+_REPO_HEADER_FILTER = (
+    r"^(runtime/src|runtime/build_tools|libhrx|loom|"
+    r"build_tools/(bazel|clang_tidy|devtools))/"
+)
+
 
 def parse_arguments(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     if "--" not in argv:
@@ -54,6 +59,7 @@ def main(argv: list[str]) -> int:
         str(args.clang_tidy),
         f"--load={args.plugin}",
         f"--checks={args.checks}",
+        f"--header-filter={_REPO_HEADER_FILTER}",
         str(args.source),
     ]
     if args.warnings_as_errors:
