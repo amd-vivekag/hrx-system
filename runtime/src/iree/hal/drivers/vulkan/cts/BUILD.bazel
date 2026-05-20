@@ -6,7 +6,11 @@
 
 # Focused CTS coverage for the Vulkan HAL.
 
-load("//build_tools/bazel:iree_hal_cts_test_suite.bzl", "iree_hal_cts_testdata")
+load(
+    "//build_tools/bazel:iree_hal_cts_test_suite.bzl",
+    "iree_hal_cts_testdata",
+    "iree_hal_remote_cts_test_suite",
+)
 load("//build_tools/embed_data:build_defs.bzl", "iree_c_embed_data")
 load("//build_tools/spirv:asm_module.bzl", "iree_spirv_asm_module")
 load("//runtime/build_tools/bazel:cc.bzl", "iree_runtime_cc_library")
@@ -570,4 +574,17 @@ iree_runtime_cc_test(
         "//runtime/src/iree/hal/cts/util:test_base",
         "//runtime/src/iree/testing:gtest",
     ],
+)
+
+iree_hal_remote_cts_test_suite(
+    data = ["//build_tools/sanitizer:lsan_suppressions_vulkan.txt"],
+    env = {
+        "LSAN_OPTIONS": "suppressions=$(location //build_tools/sanitizer:lsan_suppressions_vulkan.txt)",
+    },
+    source_backend_name = "vulkan",
+    source_backends_lib = ":backends",
+    tags = [
+        "requires-gpu-vulkan",
+    ],
+    testdata_libs = [":testdata_vulkan_spirv_lib"],
 )

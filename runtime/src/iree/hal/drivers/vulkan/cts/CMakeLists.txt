@@ -1055,4 +1055,17 @@ iree_cc_test(
 )
 endif()
 
+iree_hal_remote_cts_test_suite(
+  SOURCE_BACKEND_NAME
+    vulkan
+  SOURCE_BACKENDS_LIB
+    ::backends
+  TESTDATA_LIBS
+    ::testdata_vulkan_spirv_lib
+  NAME
+    remote
+  LABELS
+    "requires-gpu-vulkan"
+)
+
 ### BAZEL_TO_CMAKE_PRESERVES_ALL_CONTENT_BELOW_THIS_LINE ###
