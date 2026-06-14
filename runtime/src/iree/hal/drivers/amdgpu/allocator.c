@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "iree/base/threading/mutex.h"
 #include "iree/hal/drivers/amdgpu/access_policy.h"
 #include "iree/hal/drivers/amdgpu/buffer.h"
 #include "iree/hal/drivers/amdgpu/logical_device.h"
@@ -32,6 +33,9 @@ typedef struct iree_hal_amdgpu_allocator_memory_pool_t {
   // Allocation sizes submitted to HSA are rounded up to this granule.
   iree_device_size_t allocation_granule;
 
+  // Virtual-memory handle sizes and offsets must be aligned to this granule.
+  iree_device_size_t virtual_memory_granule;
+
   // Base-pointer alignment guaranteed by HSA allocations from |memory_pool|.
   iree_device_size_t allocation_alignment;
 
@@ -53,6 +57,26 @@ typedef struct iree_hal_amdgpu_allocator_memory_pools_t {
       host_fine[IREE_HAL_AMDGPU_MAX_GPU_AGENT];
 } iree_hal_amdgpu_allocator_memory_pools_t;
 
+typedef struct iree_hal_amdgpu_allocator_virtual_memory_mapping_t {
+  // Next mapping in the allocator-owned registry.
+  struct iree_hal_amdgpu_allocator_virtual_memory_mapping_t* next;
+
+  // Virtual address reservation containing this mapped range.
+  iree_hal_buffer_t* virtual_buffer;
+
+  // Physical allocation bound into |virtual_buffer|.
+  iree_hal_physical_memory_t* physical_memory;
+
+  // Byte offset in |virtual_buffer| where the mapping begins.
+  iree_device_size_t virtual_offset;
+
+  // Byte offset in |physical_memory| where the mapping begins.
+  iree_device_size_t physical_offset;
+
+  // Byte length of the mapped range.
+  iree_device_size_t size;
+} iree_hal_amdgpu_allocator_virtual_memory_mapping_t;
+
 typedef struct iree_hal_amdgpu_allocator_t {
   // HAL resource header for allocator lifetime management.
   iree_hal_resource_t resource;
@@ -72,10 +96,59 @@ typedef struct iree_hal_amdgpu_allocator_t {
   // Cached HSA memory pool properties used for placement and heap queries.
   iree_hal_amdgpu_allocator_memory_pools_t memory_pools;
 
+  // Protects |virtual_memory_mappings| and physical-memory mapped sizes.
+  iree_slim_mutex_t virtual_memory_mutex;
+
+  // Registry of currently mapped HSA virtual-memory ranges.
+  iree_hal_amdgpu_allocator_virtual_memory_mapping_t* virtual_memory_mappings;
+
   IREE_STATISTICS(
       // Aggregate allocation statistics reported through the HAL allocator API.
       iree_hal_allocator_statistics_t statistics;)
 } iree_hal_amdgpu_allocator_t;
+
+struct iree_hal_physical_memory_t {
+  // Host allocator used to free this wrapper.
+  iree_allocator_t host_allocator;
+
+  // Allocator that owns registry synchronization for this handle.
+  iree_hal_amdgpu_allocator_t* owner_allocator;
+
+  // HSA virtual-memory allocation handle.
+  hsa_amd_vmem_alloc_handle_t memory_handle;
+
+  // Allocated physical memory byte length.
+  iree_device_size_t allocation_size;
+
+  // Total mapped byte count protected by the parent allocator registry mutex.
+  iree_device_size_t mapped_size;
+
+  // Granule required for mapping this HSA virtual-memory handle.
+  iree_device_size_t virtual_memory_granule;
+
+  // HAL memory type exposed by buffers backed by this physical allocation.
+  iree_hal_memory_type_t memory_type;
+};
+
+typedef struct iree_hal_amdgpu_virtual_buffer_release_data_t {
+  // Allocator that created the reservation.
+  iree_hal_amdgpu_allocator_t* owner_allocator;
+
+  // Unowned libhsa handle used to release the virtual address range.
+  const iree_hal_amdgpu_libhsa_t* libhsa;
+
+  // Base pointer returned by hsa_amd_vmem_address_reserve_align.
+  void* base_ptr;
+
+  // Byte length of the virtual address reservation.
+  iree_device_size_t reservation_size;
+
+  // Granule used to reserve and validate the virtual address range.
+  iree_device_size_t virtual_memory_granule;
+
+  // Host allocator used to release this thunk after buffer destruction.
+  iree_allocator_t host_allocator;
+} iree_hal_amdgpu_virtual_buffer_release_data_t;
 
 typedef struct iree_hal_amdgpu_allocator_placement_t {
   // HSA memory pool selected for the allocation.
@@ -205,6 +278,20 @@ static iree_status_t iree_hal_amdgpu_allocator_query_pool_properties(
         (iree_host_size_t)allocation_granule);
   }
 
+  size_t virtual_memory_granule = 0;
+  IREE_RETURN_IF_ERROR(iree_hsa_amd_memory_pool_get_info(
+      IREE_LIBHSA(libhsa), memory_pool,
+      HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_REC_GRANULE,
+      &virtual_memory_granule));
+  if (virtual_memory_granule == 0 ||
+      !iree_device_size_is_power_of_two(virtual_memory_granule)) {
+    return iree_make_status(
+        IREE_STATUS_INTERNAL,
+        "invalid HSA virtual memory granule for an AMDGPU memory pool: "
+        "%" PRIhsz,
+        (iree_host_size_t)virtual_memory_granule);
+  }
+
   size_t allocation_alignment = 0;
   IREE_RETURN_IF_ERROR(iree_hsa_amd_memory_pool_get_info(
       IREE_LIBHSA(libhsa), memory_pool,
@@ -230,6 +317,7 @@ static iree_status_t iree_hal_amdgpu_allocator_query_pool_properties(
 
   out_pool->memory_pool = memory_pool;
   out_pool->allocation_granule = (iree_device_size_t)allocation_granule;
+  out_pool->virtual_memory_granule = (iree_device_size_t)virtual_memory_granule;
   out_pool->allocation_alignment = (iree_device_size_t)allocation_alignment;
   out_pool->max_allocation_size = (iree_device_size_t)max_allocation_size;
   return iree_ok_status();
@@ -273,6 +361,235 @@ static iree_status_t iree_hal_amdgpu_allocator_resolve_access_agents(
       allocator->topology,
       iree_hal_amdgpu_allocator_queue_affinity_domain(allocator),
       queue_affinity, out_agent_list);
+}
+
+static bool iree_hal_amdgpu_allocator_ranges_overlap(
+    iree_device_size_t lhs_offset, iree_device_size_t lhs_size,
+    iree_device_size_t rhs_offset, iree_device_size_t rhs_size) {
+  const iree_device_size_t lhs_end = lhs_offset + lhs_size;
+  const iree_device_size_t rhs_end = rhs_offset + rhs_size;
+  return lhs_offset < rhs_end && rhs_offset < lhs_end;
+}
+
+static iree_status_t iree_hal_amdgpu_allocator_allocate_virtual_memory_mapping(
+    iree_hal_amdgpu_allocator_t* allocator,
+    iree_hal_buffer_t* IREE_RESTRICT virtual_buffer,
+    iree_device_size_t virtual_offset,
+    iree_hal_physical_memory_t* IREE_RESTRICT physical_memory,
+    iree_device_size_t physical_offset, iree_device_size_t size,
+    iree_hal_amdgpu_allocator_virtual_memory_mapping_t** out_mapping) {
+  *out_mapping = NULL;
+  iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(
+      allocator->host_allocator, sizeof(*mapping), (void**)&mapping));
+  mapping->next = NULL;
+  mapping->virtual_buffer = virtual_buffer;
+  mapping->physical_memory = physical_memory;
+  mapping->virtual_offset = virtual_offset;
+  mapping->physical_offset = physical_offset;
+  mapping->size = size;
+  *out_mapping = mapping;
+  return iree_ok_status();
+}
+
+static bool iree_hal_amdgpu_allocator_has_virtual_memory_mappings_locked(
+    iree_hal_amdgpu_allocator_t* allocator, iree_hal_buffer_t* virtual_buffer) {
+  for (iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping =
+           allocator->virtual_memory_mappings;
+       mapping; mapping = mapping->next) {
+    if (mapping->virtual_buffer == virtual_buffer) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static iree_status_t
+iree_hal_amdgpu_allocator_validate_virtual_memory_range_unmapped_locked(
+    iree_hal_amdgpu_allocator_t* allocator, iree_hal_buffer_t* virtual_buffer,
+    iree_device_size_t virtual_offset, iree_device_size_t size) {
+  for (iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping =
+           allocator->virtual_memory_mappings;
+       mapping; mapping = mapping->next) {
+    if (mapping->virtual_buffer != virtual_buffer) {
+      continue;
+    }
+    if (iree_hal_amdgpu_allocator_ranges_overlap(
+            virtual_offset, size, mapping->virtual_offset, mapping->size)) {
+      return iree_make_status(
+          IREE_STATUS_FAILED_PRECONDITION,
+          "AMDGPU virtual memory range [%" PRIu64 ", %" PRIu64
+          ") overlaps existing mapping [%" PRIu64 ", %" PRIu64 ")",
+          (uint64_t)virtual_offset, (uint64_t)(virtual_offset + size),
+          (uint64_t)mapping->virtual_offset,
+          (uint64_t)(mapping->virtual_offset + mapping->size));
+    }
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t
+iree_hal_amdgpu_allocator_validate_virtual_memory_range_mapped_locked(
+    iree_hal_amdgpu_allocator_t* allocator, iree_hal_buffer_t* virtual_buffer,
+    iree_device_size_t virtual_offset, iree_device_size_t size) {
+  const iree_device_size_t range_end = virtual_offset + size;
+  iree_device_size_t cursor = virtual_offset;
+  while (cursor < range_end) {
+    const iree_hal_amdgpu_allocator_virtual_memory_mapping_t* covering_mapping =
+        NULL;
+    for (iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping =
+             allocator->virtual_memory_mappings;
+         mapping; mapping = mapping->next) {
+      const iree_device_size_t mapping_end =
+          mapping->virtual_offset + mapping->size;
+      if (mapping->virtual_buffer == virtual_buffer &&
+          mapping->virtual_offset <= cursor && mapping_end > cursor) {
+        covering_mapping = mapping;
+        break;
+      }
+    }
+    if (!covering_mapping) {
+      return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                              "AMDGPU virtual memory range [%" PRIu64
+                              ", %" PRIu64 ") is not fully mapped",
+                              (uint64_t)virtual_offset, (uint64_t)range_end);
+    }
+    const iree_device_size_t mapping_end =
+        covering_mapping->virtual_offset + covering_mapping->size;
+    cursor = mapping_end < range_end ? mapping_end : range_end;
+  }
+  return iree_ok_status();
+}
+
+static void iree_hal_amdgpu_allocator_insert_virtual_memory_mapping_locked(
+    iree_hal_amdgpu_allocator_t* allocator,
+    iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping) {
+  IREE_ASSERT(mapping->physical_memory->mapped_size <=
+              IREE_DEVICE_SIZE_MAX - mapping->size);
+  mapping->next = allocator->virtual_memory_mappings;
+  allocator->virtual_memory_mappings = mapping;
+  mapping->physical_memory->mapped_size += mapping->size;
+}
+
+static void iree_hal_amdgpu_allocator_remove_virtual_memory_mapping_locked(
+    iree_hal_amdgpu_allocator_t* allocator,
+    iree_hal_amdgpu_allocator_virtual_memory_mapping_t** mapping_ptr,
+    iree_device_size_t remove_begin, iree_device_size_t remove_end,
+    iree_hal_amdgpu_allocator_virtual_memory_mapping_t* split_tail_mapping,
+    bool* split_tail_mapping_used) {
+  iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping = *mapping_ptr;
+  const iree_device_size_t mapping_begin = mapping->virtual_offset;
+  const iree_device_size_t mapping_end =
+      mapping->virtual_offset + mapping->size;
+  const iree_device_size_t overlap_begin =
+      remove_begin > mapping_begin ? remove_begin : mapping_begin;
+  const iree_device_size_t overlap_end =
+      remove_end < mapping_end ? remove_end : mapping_end;
+  const iree_device_size_t overlap_size = overlap_end - overlap_begin;
+
+  IREE_ASSERT(mapping->physical_memory->mapped_size >= overlap_size);
+  mapping->physical_memory->mapped_size -= overlap_size;
+  if (overlap_begin == mapping_begin && overlap_end == mapping_end) {
+    *mapping_ptr = mapping->next;
+    iree_allocator_free(allocator->host_allocator, mapping);
+  } else if (overlap_begin == mapping_begin) {
+    mapping->virtual_offset = overlap_end;
+    mapping->physical_offset += overlap_size;
+    mapping->size = mapping_end - overlap_end;
+    *mapping_ptr = mapping;
+  } else if (overlap_end == mapping_end) {
+    mapping->size = overlap_begin - mapping_begin;
+    *mapping_ptr = mapping;
+  } else {
+    IREE_ASSERT(split_tail_mapping != NULL);
+    IREE_ASSERT(!*split_tail_mapping_used);
+    split_tail_mapping->next = mapping->next;
+    split_tail_mapping->virtual_buffer = mapping->virtual_buffer;
+    split_tail_mapping->physical_memory = mapping->physical_memory;
+    split_tail_mapping->virtual_offset = overlap_end;
+    split_tail_mapping->physical_offset =
+        mapping->physical_offset + (overlap_end - mapping_begin);
+    split_tail_mapping->size = mapping_end - overlap_end;
+    mapping->size = overlap_begin - mapping_begin;
+    mapping->next = split_tail_mapping;
+    *split_tail_mapping_used = true;
+    *mapping_ptr = mapping;
+  }
+}
+
+static void iree_hal_amdgpu_allocator_unmap_virtual_memory_range_locked(
+    iree_hal_amdgpu_allocator_t* allocator, iree_hal_buffer_t* virtual_buffer,
+    iree_device_size_t virtual_offset, iree_device_size_t size,
+    iree_hal_amdgpu_allocator_virtual_memory_mapping_t* split_tail_mapping,
+    bool* split_tail_mapping_used) {
+  const iree_device_size_t range_end = virtual_offset + size;
+  iree_hal_amdgpu_allocator_virtual_memory_mapping_t** mapping_ptr =
+      &allocator->virtual_memory_mappings;
+  while (*mapping_ptr) {
+    iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping = *mapping_ptr;
+    if (mapping->virtual_buffer != virtual_buffer ||
+        !iree_hal_amdgpu_allocator_ranges_overlap(
+            virtual_offset, size, mapping->virtual_offset, mapping->size)) {
+      mapping_ptr = &mapping->next;
+      continue;
+    }
+
+    iree_hal_amdgpu_allocator_remove_virtual_memory_mapping_locked(
+        allocator, mapping_ptr, virtual_offset, range_end, split_tail_mapping,
+        split_tail_mapping_used);
+    if (*mapping_ptr == mapping) {
+      mapping_ptr = &mapping->next;
+    }
+  }
+}
+
+static iree_status_t
+iree_hal_amdgpu_allocator_protect_virtual_memory_range_locked(
+    iree_hal_amdgpu_allocator_t* allocator,
+    iree_hal_amdgpu_virtual_buffer_release_data_t* release_data,
+    iree_hal_buffer_t* virtual_buffer, iree_device_size_t virtual_offset,
+    iree_device_size_t size, const hsa_amd_memory_access_desc_t* access_descs,
+    iree_host_size_t access_desc_count) {
+  const iree_device_size_t range_end = virtual_offset + size;
+  iree_status_t status = iree_ok_status();
+  for (iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping =
+           allocator->virtual_memory_mappings;
+       iree_status_is_ok(status) && mapping; mapping = mapping->next) {
+    if (mapping->virtual_buffer != virtual_buffer ||
+        !iree_hal_amdgpu_allocator_ranges_overlap(
+            virtual_offset, size, mapping->virtual_offset, mapping->size)) {
+      continue;
+    }
+
+    const iree_device_size_t mapping_end =
+        mapping->virtual_offset + mapping->size;
+    const iree_device_size_t overlap_begin =
+        virtual_offset > mapping->virtual_offset ? virtual_offset
+                                                 : mapping->virtual_offset;
+    const iree_device_size_t overlap_end =
+        range_end < mapping_end ? range_end : mapping_end;
+    const iree_device_size_t overlap_size = overlap_end - overlap_begin;
+    void* mapped_base_ptr = (uint8_t*)release_data->base_ptr + overlap_begin;
+    status = iree_hsa_amd_vmem_set_access(IREE_LIBHSA(allocator->libhsa),
+                                          mapped_base_ptr, (size_t)overlap_size,
+                                          access_descs, access_desc_count);
+  }
+  return status;
+}
+
+static void iree_hal_amdgpu_allocator_deinitialize_virtual_memory_registry(
+    iree_hal_amdgpu_allocator_t* allocator) {
+  IREE_ASSERT(allocator->virtual_memory_mappings == NULL);
+  iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping =
+      allocator->virtual_memory_mappings;
+  while (mapping) {
+    iree_hal_amdgpu_allocator_virtual_memory_mapping_t* next_mapping =
+        mapping->next;
+    iree_allocator_free(allocator->host_allocator, mapping);
+    mapping = next_mapping;
+  }
+  allocator->virtual_memory_mappings = NULL;
+  iree_slim_mutex_deinitialize(&allocator->virtual_memory_mutex);
 }
 
 static bool iree_hal_amdgpu_allocator_find_gpu_agent_ordinal(
@@ -574,6 +891,7 @@ iree_status_t iree_hal_amdgpu_allocator_create(
   allocator->logical_device = logical_device;
   allocator->libhsa = libhsa;
   allocator->topology = topology;
+  iree_slim_mutex_initialize(&allocator->virtual_memory_mutex);
 
   iree_status_t status = iree_ok_status();
   for (iree_host_size_t i = 0;
@@ -622,9 +940,11 @@ static void iree_hal_amdgpu_allocator_destroy(
     iree_hal_allocator_t* IREE_RESTRICT base_allocator) {
   iree_hal_amdgpu_allocator_t* allocator =
       iree_hal_amdgpu_allocator_cast(base_allocator);
+  iree_allocator_t host_allocator = allocator->host_allocator;
   IREE_TRACE_ZONE_BEGIN(z0);
 
-  iree_allocator_free(allocator->host_allocator, allocator);
+  iree_hal_amdgpu_allocator_deinitialize_virtual_memory_registry(allocator);
+  iree_allocator_free(host_allocator, allocator);
 
   IREE_TRACE_ZONE_END(z0);
 }
@@ -1539,7 +1859,206 @@ static iree_status_t iree_hal_amdgpu_allocator_export_buffer(
 
 static bool iree_hal_amdgpu_allocator_supports_virtual_memory(
     iree_hal_allocator_t* IREE_RESTRICT base_allocator) {
-  return false;
+  (void)base_allocator;
+  return true;
+}
+
+static iree_device_size_t iree_hal_amdgpu_allocator_max_granule(
+    iree_device_size_t lhs, iree_device_size_t rhs) {
+  return lhs > rhs ? lhs : rhs;
+}
+
+static iree_status_t
+iree_hal_amdgpu_allocator_resolve_virtual_memory_reservation_granule(
+    iree_hal_amdgpu_allocator_t* allocator,
+    iree_hal_queue_affinity_t queue_affinity,
+    iree_hal_queue_affinity_t* out_queue_affinity,
+    iree_device_size_t* out_virtual_memory_granule) {
+  if (!queue_affinity) queue_affinity = IREE_HAL_QUEUE_AFFINITY_ANY;
+
+  const iree_hal_amdgpu_queue_affinity_domain_t domain =
+      iree_hal_amdgpu_allocator_queue_affinity_domain(allocator);
+  iree_hal_amdgpu_queue_affinity_physical_device_set_t physical_device_set;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_queue_affinity_select_physical_devices(
+      domain, queue_affinity, &physical_device_set));
+  *out_queue_affinity = physical_device_set.queue_affinity;
+  iree_device_size_t virtual_memory_granule = 0;
+  for (iree_host_size_t device_ordinal = 0;
+       device_ordinal < domain.physical_device_count; ++device_ordinal) {
+    if (!iree_all_bits_set(physical_device_set.physical_device_mask,
+                           ((uint64_t)1) << device_ordinal)) {
+      continue;
+    }
+    const iree_hal_amdgpu_allocator_memory_pool_t* device_coarse =
+        &allocator->memory_pools.device_coarse[device_ordinal];
+    if (device_coarse->memory_pool.handle) {
+      virtual_memory_granule = iree_hal_amdgpu_allocator_max_granule(
+          virtual_memory_granule, device_coarse->virtual_memory_granule);
+    }
+    const iree_hal_amdgpu_allocator_memory_pool_t* device_fine =
+        &allocator->memory_pools.device_fine[device_ordinal];
+    if (device_fine->memory_pool.handle) {
+      virtual_memory_granule = iree_hal_amdgpu_allocator_max_granule(
+          virtual_memory_granule, device_fine->virtual_memory_granule);
+    }
+    const iree_hal_amdgpu_allocator_memory_pool_t* host_fine =
+        &allocator->memory_pools.host_fine[device_ordinal];
+    if (host_fine->memory_pool.handle) {
+      virtual_memory_granule = iree_hal_amdgpu_allocator_max_granule(
+          virtual_memory_granule, host_fine->virtual_memory_granule);
+    }
+  }
+  if (virtual_memory_granule == 0) {
+    return iree_make_status(IREE_STATUS_INTERNAL,
+                            "AMDGPU virtual memory granule is unavailable");
+  }
+
+  *out_virtual_memory_granule = virtual_memory_granule;
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_amdgpu_allocator_validate_virtual_memory_range(
+    iree_device_size_t offset, iree_device_size_t size,
+    iree_device_size_t capacity, iree_device_size_t granule,
+    const char* range_name) {
+  if (size == 0) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "AMDGPU %s range must be non-zero", range_name);
+  }
+  if (!iree_device_size_has_alignment(offset, granule) ||
+      !iree_device_size_has_alignment(size, granule)) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "AMDGPU %s range offset %" PRIu64 " and size %" PRIu64
+        " must be aligned to virtual memory granule %" PRIu64,
+        range_name, (uint64_t)offset, (uint64_t)size, (uint64_t)granule);
+  }
+  iree_device_size_t range_end = 0;
+  if (!iree_device_size_checked_add(offset, size, &range_end) ||
+      range_end > capacity) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "AMDGPU %s range [%" PRIu64 ", %" PRIu64 ") exceeds capacity %" PRIu64,
+        range_name, (uint64_t)offset, (uint64_t)range_end, (uint64_t)capacity);
+  }
+  if (size > (iree_device_size_t)SIZE_MAX) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "AMDGPU %s range size %" PRIu64
+                            " exceeds HSA size_t capacity",
+                            range_name, (uint64_t)size);
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t
+iree_hal_amdgpu_allocator_validate_virtual_memory_advice_range(
+    iree_device_size_t offset, iree_device_size_t size,
+    iree_device_size_t capacity) {
+  iree_device_size_t range_end = 0;
+  if (!iree_device_size_checked_add(offset, size, &range_end) ||
+      range_end > capacity) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "AMDGPU virtual memory advice range [%" PRIu64
+                            ", %" PRIu64 ") exceeds reservation size %" PRIu64,
+                            (uint64_t)offset, (uint64_t)range_end,
+                            (uint64_t)capacity);
+  }
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_amdgpu_allocator_translate_vmem_memory_type(
+    iree_hal_memory_type_t memory_type,
+    hsa_amd_memory_type_t* out_hsa_memory_type) {
+  if (iree_all_bits_set(memory_type, IREE_HAL_MEMORY_TYPE_HOST_LOCAL)) {
+    *out_hsa_memory_type = MEMORY_TYPE_PINNED;
+    return iree_ok_status();
+  }
+  *out_hsa_memory_type = MEMORY_TYPE_NONE;
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_amdgpu_allocator_translate_memory_protection(
+    iree_hal_memory_protection_t protection,
+    hsa_access_permission_t* out_permission) {
+  switch (protection) {
+    case IREE_HAL_MEMORY_PROTECTION_NONE:
+      *out_permission = HSA_ACCESS_PERMISSION_NONE;
+      return iree_ok_status();
+    case IREE_HAL_MEMORY_PROTECTION_READ:
+      *out_permission = HSA_ACCESS_PERMISSION_RO;
+      return iree_ok_status();
+    case IREE_HAL_MEMORY_PROTECTION_WRITE:
+      *out_permission = HSA_ACCESS_PERMISSION_WO;
+      return iree_ok_status();
+    case IREE_HAL_MEMORY_PROTECTION_READ_WRITE:
+      *out_permission = HSA_ACCESS_PERMISSION_RW;
+      return iree_ok_status();
+    default:
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "unsupported AMDGPU virtual memory protection "
+                              "flags: 0x%" PRIx64,
+                              protection);
+  }
+}
+
+static iree_status_t iree_hal_amdgpu_allocator_populate_memory_access_descs(
+    iree_hal_amdgpu_allocator_t* allocator,
+    iree_hal_queue_affinity_t queue_affinity,
+    hsa_access_permission_t permission,
+    hsa_amd_memory_access_desc_t* access_descs,
+    iree_host_size_t* out_access_desc_count) {
+  if (!queue_affinity) queue_affinity = IREE_HAL_QUEUE_AFFINITY_ANY;
+  iree_hal_amdgpu_access_agent_list_t access_agents;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_resolve_access_agents(
+      allocator, queue_affinity, &access_agents));
+
+  for (uint32_t i = 0; i < access_agents.count; ++i) {
+    access_descs[i] = (hsa_amd_memory_access_desc_t){
+        .agent_handle = access_agents.values[i],
+        .permissions = permission,
+    };
+  }
+  *out_access_desc_count = access_agents.count;
+  return iree_ok_status();
+}
+
+static void iree_hal_amdgpu_allocator_release_virtual_buffer(
+    void* user_data, iree_hal_buffer_t* buffer) {
+  iree_hal_amdgpu_virtual_buffer_release_data_t* data =
+      (iree_hal_amdgpu_virtual_buffer_release_data_t*)user_data;
+  IREE_TRACE_ZONE_BEGIN(z0);
+  (void)buffer;
+
+  if (data->base_ptr) {
+    iree_hal_amdgpu_hsa_cleanup_assert_success(
+        iree_hsa_amd_vmem_address_free_raw(data->libhsa, data->base_ptr,
+                                           (size_t)data->reservation_size));
+  }
+  iree_allocator_free(data->host_allocator, data);
+
+  IREE_TRACE_ZONE_END(z0);
+}
+
+static iree_status_t iree_hal_amdgpu_allocator_require_virtual_buffer(
+    iree_hal_amdgpu_allocator_t* allocator, iree_hal_buffer_t* virtual_buffer,
+    iree_hal_amdgpu_virtual_buffer_release_data_t** out_release_data) {
+  void* user_data = NULL;
+  if (!iree_hal_amdgpu_buffer_matches_release_callback(
+          virtual_buffer, iree_hal_amdgpu_allocator_release_virtual_buffer,
+          &user_data)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "AMDGPU virtual memory operation requires a "
+                            "virtual memory reservation buffer");
+  }
+  iree_hal_amdgpu_virtual_buffer_release_data_t* release_data =
+      (iree_hal_amdgpu_virtual_buffer_release_data_t*)user_data;
+  if (release_data->owner_allocator != allocator) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "AMDGPU virtual memory reservation belongs to a "
+                            "different allocator");
+  }
+  *out_release_data = release_data;
+  return iree_ok_status();
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_query_granularity(
@@ -1549,8 +2068,41 @@ static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_query_granularity(
     iree_device_size_t* IREE_RESTRICT out_recommended_page_size) {
   *out_minimum_page_size = 0;
   *out_recommended_page_size = 0;
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+  iree_hal_buffer_params_canonicalize(&params);
+
+  iree_hal_queue_affinity_t resolved_queue_affinity = 0;
+  iree_device_size_t reservation_granule = 0;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_amdgpu_allocator_resolve_virtual_memory_reservation_granule(
+          allocator, params.queue_affinity, &resolved_queue_affinity,
+          &reservation_granule));
+  params.queue_affinity = resolved_queue_affinity;
+
+  iree_hal_amdgpu_allocator_placement_t memory_placement;
+  if (!iree_hal_amdgpu_allocator_resolve_placement(allocator, &params,
+                                                   &memory_placement)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "allocator cannot query AMDGPU virtual memory "
+                            "granularity for the given parameters");
+  }
+  const iree_device_size_t virtual_memory_granule =
+      iree_hal_amdgpu_allocator_max_granule(
+          reservation_granule,
+          memory_placement.memory_pool->virtual_memory_granule);
+  if (!iree_device_size_is_valid_alignment(params.min_alignment) ||
+      params.min_alignment > virtual_memory_granule) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "requested AMDGPU virtual memory alignment %" PRIu64
+                            " exceeds HSA virtual memory granule %" PRIu64,
+                            (uint64_t)params.min_alignment,
+                            (uint64_t)virtual_memory_granule);
+  }
+
+  *out_minimum_page_size = virtual_memory_granule;
+  *out_recommended_page_size = virtual_memory_granule;
+  return iree_ok_status();
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_reserve(
@@ -1558,15 +2110,98 @@ static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_reserve(
     iree_hal_queue_affinity_t queue_affinity, iree_device_size_t size,
     iree_hal_buffer_t** IREE_RESTRICT out_virtual_buffer) {
   *out_virtual_buffer = NULL;
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+
+  iree_hal_queue_affinity_t resolved_queue_affinity = 0;
+  iree_device_size_t virtual_memory_granule = 0;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_amdgpu_allocator_resolve_virtual_memory_reservation_granule(
+          allocator, queue_affinity, &resolved_queue_affinity,
+          &virtual_memory_granule));
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_validate_virtual_memory_range(
+      /*offset=*/0, size, size, virtual_memory_granule, "virtual reservation"));
+
+  void* base_ptr = NULL;
+  iree_status_t status = iree_hsa_amd_vmem_address_reserve_align(
+      IREE_LIBHSA(allocator->libhsa), &base_ptr, (size_t)size, /*address=*/0,
+      virtual_memory_granule, /*flags=*/0);
+
+  iree_hal_amdgpu_virtual_buffer_release_data_t* release_data = NULL;
+  if (iree_status_is_ok(status)) {
+    status =
+        iree_allocator_malloc(allocator->host_allocator, sizeof(*release_data),
+                              (void**)&release_data);
+  }
+  if (iree_status_is_ok(status)) {
+    memset(release_data, 0, sizeof(*release_data));
+    release_data->owner_allocator = allocator;
+    release_data->libhsa = allocator->libhsa;
+    release_data->base_ptr = base_ptr;
+    release_data->reservation_size = size;
+    release_data->virtual_memory_granule = virtual_memory_granule;
+    release_data->host_allocator = allocator->host_allocator;
+  }
+
+  iree_hal_buffer_t* virtual_buffer = NULL;
+  if (iree_status_is_ok(status)) {
+    const iree_hal_buffer_placement_t placement = {
+        .device = (iree_hal_device_t*)allocator->logical_device,
+        .queue_affinity = resolved_queue_affinity ? resolved_queue_affinity
+                                                  : IREE_HAL_QUEUE_AFFINITY_ANY,
+        .flags = IREE_HAL_BUFFER_PLACEMENT_FLAG_NONE,
+    };
+    const iree_hal_buffer_release_callback_t release_callback = {
+        .fn = iree_hal_amdgpu_allocator_release_virtual_buffer,
+        .user_data = release_data,
+    };
+    status = iree_hal_amdgpu_buffer_create(
+        allocator->libhsa, placement, IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL,
+        IREE_HAL_MEMORY_ACCESS_ALL,
+        IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_DISPATCH, size,
+        size, base_ptr, release_callback, allocator->host_allocator,
+        &virtual_buffer);
+  }
+
+  if (iree_status_is_ok(status)) {
+    *out_virtual_buffer = virtual_buffer;
+  } else {
+    iree_hal_buffer_release(virtual_buffer);
+    if (!virtual_buffer) {
+      if (base_ptr) {
+        status = iree_status_join(status, iree_hsa_amd_vmem_address_free(
+                                              IREE_LIBHSA(allocator->libhsa),
+                                              base_ptr, (size_t)size));
+      }
+      iree_allocator_free(allocator->host_allocator, release_data);
+    }
+  }
+  return status;
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_release(
     iree_hal_allocator_t* IREE_RESTRICT base_allocator,
     iree_hal_buffer_t* IREE_RESTRICT virtual_buffer) {
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+  iree_hal_amdgpu_virtual_buffer_release_data_t* release_data = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_require_virtual_buffer(
+      allocator, virtual_buffer, &release_data));
+  (void)release_data;
+
+  iree_slim_mutex_lock(&allocator->virtual_memory_mutex);
+  iree_status_t status = iree_ok_status();
+  if (iree_hal_amdgpu_allocator_has_virtual_memory_mappings_locked(
+          allocator, virtual_buffer)) {
+    status = iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "AMDGPU virtual memory reservations must be fully unmapped before "
+        "release");
+  } else {
+    iree_hal_buffer_destroy(virtual_buffer);
+  }
+  iree_slim_mutex_unlock(&allocator->virtual_memory_mutex);
+  return status;
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_physical_memory_allocate(
@@ -1575,15 +2210,112 @@ static iree_status_t iree_hal_amdgpu_allocator_physical_memory_allocate(
     iree_allocator_t host_allocator,
     iree_hal_physical_memory_t** IREE_RESTRICT out_physical_memory) {
   *out_physical_memory = NULL;
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+  if (size == 0) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "AMDGPU physical memory allocations must be non-zero");
+  }
+  if (size > (iree_device_size_t)SIZE_MAX) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "AMDGPU physical memory allocation size %" PRIu64
+                            " exceeds HSA size_t capacity",
+                            (uint64_t)size);
+  }
+
+  iree_hal_buffer_params_canonicalize(&params);
+  iree_hal_amdgpu_allocator_placement_t memory_placement;
+  if (!iree_hal_amdgpu_allocator_resolve_placement(allocator, &params,
+                                                   &memory_placement)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "allocator cannot allocate AMDGPU physical memory "
+                            "with the given parameters");
+  }
+  if (!iree_device_size_is_valid_alignment(params.min_alignment) ||
+      params.min_alignment >
+          memory_placement.memory_pool->virtual_memory_granule) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "requested AMDGPU physical memory alignment %" PRIu64
+        " exceeds HSA virtual memory granule %" PRIu64,
+        (uint64_t)params.min_alignment,
+        (uint64_t)memory_placement.memory_pool->virtual_memory_granule);
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_validate_virtual_memory_range(
+      /*offset=*/0, size, size,
+      memory_placement.memory_pool->virtual_memory_granule,
+      "physical allocation"));
+  if (size > memory_placement.memory_pool->max_allocation_size) {
+    return iree_make_status(
+        IREE_STATUS_OUT_OF_RANGE,
+        "AMDGPU physical memory allocation size %" PRIu64
+        " exceeds HSA memory pool max allocation size %" PRIu64,
+        (uint64_t)size,
+        (uint64_t)memory_placement.memory_pool->max_allocation_size);
+  }
+
+  hsa_amd_memory_type_t hsa_memory_type = MEMORY_TYPE_NONE;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_translate_vmem_memory_type(
+      memory_placement.memory_type, &hsa_memory_type));
+
+  iree_hal_physical_memory_t* physical_memory = NULL;
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(
+      host_allocator, sizeof(*physical_memory), (void**)&physical_memory));
+  memset(physical_memory, 0, sizeof(*physical_memory));
+  physical_memory->host_allocator = host_allocator;
+  physical_memory->owner_allocator = allocator;
+  physical_memory->allocation_size = size;
+  physical_memory->virtual_memory_granule =
+      memory_placement.memory_pool->virtual_memory_granule;
+  physical_memory->memory_type = memory_placement.memory_type;
+
+  iree_status_t status = iree_hsa_amd_vmem_handle_create(
+      IREE_LIBHSA(allocator->libhsa), memory_placement.memory_pool->memory_pool,
+      (size_t)size, hsa_memory_type, /*flags=*/0,
+      &physical_memory->memory_handle);
+  if (iree_status_is_ok(status)) {
+    IREE_STATISTICS(iree_hal_allocator_statistics_record_alloc(
+        &allocator->statistics, physical_memory->memory_type,
+        physical_memory->allocation_size));
+    *out_physical_memory = physical_memory;
+  } else {
+    iree_allocator_free(host_allocator, physical_memory);
+  }
+  return status;
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_physical_memory_free(
     iree_hal_allocator_t* IREE_RESTRICT base_allocator,
     iree_hal_physical_memory_t* IREE_RESTRICT physical_memory) {
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+  if (physical_memory->owner_allocator != allocator) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "AMDGPU physical memory allocation belongs to a "
+                            "different allocator");
+  }
+
+  iree_slim_mutex_lock(&allocator->virtual_memory_mutex);
+  iree_status_t status = iree_ok_status();
+  if (physical_memory->mapped_size != 0) {
+    status = iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "AMDGPU physical memory allocation still has %" PRIu64 " mapped bytes",
+        (uint64_t)physical_memory->mapped_size);
+  } else {
+    status = iree_hsa_amd_vmem_handle_release(IREE_LIBHSA(allocator->libhsa),
+                                              physical_memory->memory_handle);
+    if (iree_status_is_ok(status)) {
+      IREE_STATISTICS(iree_hal_allocator_statistics_record_free(
+          &allocator->statistics, physical_memory->memory_type,
+          physical_memory->allocation_size));
+      iree_allocator_t host_allocator = physical_memory->host_allocator;
+      iree_allocator_free(host_allocator, physical_memory);
+    }
+  }
+  iree_slim_mutex_unlock(&allocator->virtual_memory_mutex);
+  return status;
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_map(
@@ -1592,16 +2324,99 @@ static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_map(
     iree_device_size_t virtual_offset,
     iree_hal_physical_memory_t* IREE_RESTRICT physical_memory,
     iree_device_size_t physical_offset, iree_device_size_t size) {
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+  iree_hal_amdgpu_virtual_buffer_release_data_t* release_data = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_require_virtual_buffer(
+      allocator, virtual_buffer, &release_data));
+  if (physical_memory->owner_allocator != allocator) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "AMDGPU physical memory allocation belongs to a "
+                            "different allocator");
+  }
+
+  const iree_device_size_t virtual_memory_granule =
+      iree_hal_amdgpu_allocator_max_granule(
+          release_data->virtual_memory_granule,
+          physical_memory->virtual_memory_granule);
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_validate_virtual_memory_range(
+      virtual_offset, size, release_data->reservation_size,
+      virtual_memory_granule, "virtual map"));
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_validate_virtual_memory_range(
+      physical_offset, size, physical_memory->allocation_size,
+      physical_memory->virtual_memory_granule, "physical map"));
+  if (physical_offset > (iree_device_size_t)SIZE_MAX) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "AMDGPU physical memory map offset %" PRIu64
+                            " exceeds HSA size_t capacity",
+                            (uint64_t)physical_offset);
+  }
+
+  iree_hal_amdgpu_allocator_virtual_memory_mapping_t* mapping = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_amdgpu_allocator_allocate_virtual_memory_mapping(
+          allocator, virtual_buffer, virtual_offset, physical_memory,
+          physical_offset, size, &mapping));
+
+  void* mapped_base_ptr = (uint8_t*)release_data->base_ptr + virtual_offset;
+  iree_slim_mutex_lock(&allocator->virtual_memory_mutex);
+  iree_status_t status =
+      iree_hal_amdgpu_allocator_validate_virtual_memory_range_unmapped_locked(
+          allocator, virtual_buffer, virtual_offset, size);
+  if (iree_status_is_ok(status)) {
+    status = iree_hsa_amd_vmem_map(
+        IREE_LIBHSA(allocator->libhsa), mapped_base_ptr, (size_t)size,
+        (size_t)physical_offset, physical_memory->memory_handle, /*flags=*/0);
+  }
+  if (iree_status_is_ok(status)) {
+    iree_hal_amdgpu_allocator_insert_virtual_memory_mapping_locked(allocator,
+                                                                   mapping);
+    mapping = NULL;
+  }
+  iree_slim_mutex_unlock(&allocator->virtual_memory_mutex);
+  iree_allocator_free(allocator->host_allocator, mapping);
+  return status;
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_unmap(
     iree_hal_allocator_t* IREE_RESTRICT base_allocator,
     iree_hal_buffer_t* IREE_RESTRICT virtual_buffer,
     iree_device_size_t virtual_offset, iree_device_size_t size) {
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+  iree_hal_amdgpu_virtual_buffer_release_data_t* release_data = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_require_virtual_buffer(
+      allocator, virtual_buffer, &release_data));
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_validate_virtual_memory_range(
+      virtual_offset, size, release_data->reservation_size,
+      release_data->virtual_memory_granule, "virtual unmap"));
+
+  iree_hal_amdgpu_allocator_virtual_memory_mapping_t* split_tail_mapping = NULL;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_amdgpu_allocator_allocate_virtual_memory_mapping(
+          allocator, virtual_buffer, virtual_offset, /*physical_memory=*/NULL,
+          /*physical_offset=*/0, size, &split_tail_mapping));
+
+  void* mapped_base_ptr = (uint8_t*)release_data->base_ptr + virtual_offset;
+  iree_slim_mutex_lock(&allocator->virtual_memory_mutex);
+  iree_status_t status =
+      iree_hal_amdgpu_allocator_validate_virtual_memory_range_mapped_locked(
+          allocator, virtual_buffer, virtual_offset, size);
+  if (iree_status_is_ok(status)) {
+    status = iree_hsa_amd_vmem_unmap(IREE_LIBHSA(allocator->libhsa),
+                                     mapped_base_ptr, (size_t)size);
+  }
+  bool split_tail_mapping_used = false;
+  if (iree_status_is_ok(status)) {
+    iree_hal_amdgpu_allocator_unmap_virtual_memory_range_locked(
+        allocator, virtual_buffer, virtual_offset, size, split_tail_mapping,
+        &split_tail_mapping_used);
+  }
+  iree_slim_mutex_unlock(&allocator->virtual_memory_mutex);
+  if (!split_tail_mapping_used) {
+    iree_allocator_free(allocator->host_allocator, split_tail_mapping);
+  }
+  return status;
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_protect(
@@ -1610,8 +2425,35 @@ static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_protect(
     iree_device_size_t virtual_offset, iree_device_size_t size,
     iree_hal_queue_affinity_t queue_affinity,
     iree_hal_memory_protection_t protection) {
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+  iree_hal_amdgpu_virtual_buffer_release_data_t* release_data = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_require_virtual_buffer(
+      allocator, virtual_buffer, &release_data));
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_validate_virtual_memory_range(
+      virtual_offset, size, release_data->reservation_size,
+      release_data->virtual_memory_granule, "virtual protect"));
+
+  hsa_access_permission_t permission = HSA_ACCESS_PERMISSION_NONE;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_translate_memory_protection(
+      protection, &permission));
+  hsa_amd_memory_access_desc_t access_descs[IREE_HAL_AMDGPU_MAX_CPU_AGENT +
+                                            IREE_HAL_AMDGPU_MAX_GPU_AGENT];
+  iree_host_size_t access_desc_count = 0;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_populate_memory_access_descs(
+      allocator, queue_affinity, permission, access_descs, &access_desc_count));
+
+  iree_slim_mutex_lock(&allocator->virtual_memory_mutex);
+  iree_status_t status =
+      iree_hal_amdgpu_allocator_validate_virtual_memory_range_mapped_locked(
+          allocator, virtual_buffer, virtual_offset, size);
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_amdgpu_allocator_protect_virtual_memory_range_locked(
+        allocator, release_data, virtual_buffer, virtual_offset, size,
+        access_descs, access_desc_count);
+  }
+  iree_slim_mutex_unlock(&allocator->virtual_memory_mutex);
+  return status;
 }
 
 static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_advise(
@@ -1619,8 +2461,17 @@ static iree_status_t iree_hal_amdgpu_allocator_virtual_memory_advise(
     iree_hal_buffer_t* IREE_RESTRICT virtual_buffer,
     iree_device_size_t virtual_offset, iree_device_size_t size,
     iree_hal_queue_affinity_t queue_affinity, iree_hal_memory_advice_t advice) {
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "AMDGPU allocator does not support virtual memory");
+  iree_hal_amdgpu_allocator_t* allocator =
+      iree_hal_amdgpu_allocator_cast(base_allocator);
+  iree_hal_amdgpu_virtual_buffer_release_data_t* release_data = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_amdgpu_allocator_require_virtual_buffer(
+      allocator, virtual_buffer, &release_data));
+  IREE_RETURN_IF_ERROR(
+      iree_hal_amdgpu_allocator_validate_virtual_memory_advice_range(
+          virtual_offset, size, release_data->reservation_size));
+  (void)queue_affinity;
+  (void)advice;
+  return iree_ok_status();
 }
 
 static const iree_hal_allocator_vtable_t iree_hal_amdgpu_allocator_vtable = {

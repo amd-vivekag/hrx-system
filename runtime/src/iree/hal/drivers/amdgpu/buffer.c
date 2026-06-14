@@ -327,6 +327,22 @@ void iree_hal_amdgpu_buffer_set_profile_allocation(
   buffer->profile_alignment = alignment;
 }
 
+bool iree_hal_amdgpu_buffer_matches_release_callback(
+    iree_hal_buffer_t* base_buffer, iree_hal_buffer_release_fn_t release_fn,
+    void** out_user_data) {
+  if (out_user_data) *out_user_data = NULL;
+  if (!iree_hal_resource_is((const iree_hal_resource_t*)base_buffer,
+                            &iree_hal_amdgpu_buffer_vtable)) {
+    return false;
+  }
+  iree_hal_amdgpu_buffer_t* buffer = iree_hal_amdgpu_buffer_cast(base_buffer);
+  if (buffer->release_callback.fn != release_fn) {
+    return false;
+  }
+  if (out_user_data) *out_user_data = buffer->release_callback.user_data;
+  return true;
+}
+
 static void iree_hal_amdgpu_buffer_destroy(iree_hal_buffer_t* base_buffer) {
   iree_hal_amdgpu_buffer_t* buffer = iree_hal_amdgpu_buffer_cast(base_buffer);
   iree_allocator_t host_allocator = buffer->host_allocator;

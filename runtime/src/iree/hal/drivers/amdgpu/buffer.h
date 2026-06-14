@@ -112,6 +112,12 @@ void iree_hal_amdgpu_buffer_set_profile_allocation(
     uint64_t pool_id, uint32_t physical_device_ordinal,
     iree_device_size_t alignment);
 
+// Returns true if |buffer| is an AMDGPU buffer using |release_fn|.
+// If |out_user_data| is provided it will receive the callback user data.
+bool iree_hal_amdgpu_buffer_matches_release_callback(
+    iree_hal_buffer_t* buffer, iree_hal_buffer_release_fn_t release_fn,
+    void** out_user_data);
+
 // Returns the HSA-allocated base pointer for the given |buffer|, or NULL if
 // |buffer| is not an AMDGPU buffer. HSA uses unified virtual addressing so
 // the returned pointer is valid for both host and GPU access.

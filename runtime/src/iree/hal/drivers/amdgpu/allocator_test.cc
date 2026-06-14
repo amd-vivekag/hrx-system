@@ -67,6 +67,56 @@ class AllocatorTest : public ::testing::Test {
     void* ptr_ = nullptr;
   };
 
+  class VirtualBuffer {
+   public:
+    explicit VirtualBuffer(iree_hal_allocator_t* allocator)
+        : allocator_(allocator) {}
+
+    ~VirtualBuffer() { Reset(); }
+
+    VirtualBuffer(const VirtualBuffer&) = delete;
+    VirtualBuffer& operator=(const VirtualBuffer&) = delete;
+
+    iree_hal_buffer_t* get() const { return buffer_; }
+    iree_hal_buffer_t** out() { return &buffer_; }
+
+    void Reset() {
+      if (!buffer_) return;
+      IREE_EXPECT_OK(
+          iree_hal_allocator_virtual_memory_release(allocator_, buffer_));
+      buffer_ = nullptr;
+    }
+
+   private:
+    iree_hal_allocator_t* allocator_ = nullptr;
+    iree_hal_buffer_t* buffer_ = nullptr;
+  };
+
+  class PhysicalMemory {
+   public:
+    explicit PhysicalMemory(iree_hal_allocator_t* allocator)
+        : allocator_(allocator) {}
+
+    ~PhysicalMemory() { Reset(); }
+
+    PhysicalMemory(const PhysicalMemory&) = delete;
+    PhysicalMemory& operator=(const PhysicalMemory&) = delete;
+
+    iree_hal_physical_memory_t* get() const { return physical_memory_; }
+    iree_hal_physical_memory_t** out() { return &physical_memory_; }
+
+    void Reset() {
+      if (!physical_memory_) return;
+      IREE_EXPECT_OK(iree_hal_allocator_physical_memory_free(allocator_,
+                                                             physical_memory_));
+      physical_memory_ = nullptr;
+    }
+
+   private:
+    iree_hal_allocator_t* allocator_ = nullptr;
+    iree_hal_physical_memory_t* physical_memory_ = nullptr;
+  };
+
   static void SetUpTestSuite() {
     host_allocator_ = iree_allocator_system();
     iree_status_t status = iree_hal_amdgpu_libhsa_initialize(
@@ -351,6 +401,93 @@ TEST_F(AllocatorTest, OverAlignedAllocationIsRejected) {
       iree_hal_allocator_allocate_buffer(test_device.allocator(), params,
                                          /*allocation_size=*/1, &buffer));
   EXPECT_EQ(buffer, nullptr);
+}
+
+TEST_F(AllocatorTest, VirtualMemoryMapProtectFillUnmap) {
+  TestLogicalDevice test_device;
+  IREE_ASSERT_OK(test_device.Initialize(&libhsa_, &topology_, host_allocator_));
+  ASSERT_TRUE(
+      iree_hal_allocator_supports_virtual_memory(test_device.allocator()));
+
+  iree_hal_buffer_params_t params = {0};
+  params.type = IREE_HAL_MEMORY_TYPE_OPTIMAL_FOR_DEVICE |
+                IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL;
+  params.usage =
+      IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_DISPATCH_STORAGE;
+
+  iree_device_size_t minimum_page_size = 0;
+  iree_device_size_t recommended_page_size = 0;
+  IREE_ASSERT_OK(iree_hal_allocator_virtual_memory_query_granularity(
+      test_device.allocator(), params, &minimum_page_size,
+      &recommended_page_size));
+  ASSERT_NE(minimum_page_size, 0u);
+  ASSERT_NE(recommended_page_size, 0u);
+  ASSERT_GE(recommended_page_size, minimum_page_size);
+
+  VirtualBuffer virtual_buffer(test_device.allocator());
+  IREE_ASSERT_OK(iree_hal_allocator_virtual_memory_reserve(
+      test_device.allocator(), IREE_HAL_QUEUE_AFFINITY_ANY,
+      recommended_page_size, virtual_buffer.out()));
+  ASSERT_NE(virtual_buffer.get(), nullptr);
+  EXPECT_EQ(iree_hal_buffer_byte_length(virtual_buffer.get()),
+            recommended_page_size);
+
+  PhysicalMemory physical_memory(test_device.allocator());
+  IREE_ASSERT_OK(iree_hal_allocator_physical_memory_allocate(
+      test_device.allocator(), params, recommended_page_size, host_allocator_,
+      physical_memory.out()));
+  ASSERT_NE(physical_memory.get(), nullptr);
+
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_FAILED_PRECONDITION,
+      iree_hal_allocator_virtual_memory_protect(
+          test_device.allocator(), virtual_buffer.get(), /*virtual_offset=*/0,
+          recommended_page_size, IREE_HAL_QUEUE_AFFINITY_ANY,
+          IREE_HAL_MEMORY_PROTECTION_READ_WRITE));
+
+  IREE_ASSERT_OK(iree_hal_allocator_virtual_memory_map(
+      test_device.allocator(), virtual_buffer.get(), /*virtual_offset=*/0,
+      physical_memory.get(), /*physical_offset=*/0, recommended_page_size));
+  IREE_ASSERT_OK(iree_hal_allocator_virtual_memory_protect(
+      test_device.allocator(), virtual_buffer.get(), /*virtual_offset=*/0,
+      recommended_page_size, IREE_HAL_QUEUE_AFFINITY_ANY,
+      IREE_HAL_MEMORY_PROTECTION_READ_WRITE));
+
+  constexpr iree_device_size_t kTouchedSize = 256;
+  ASSERT_GE(recommended_page_size, kTouchedSize);
+  constexpr uint32_t kPattern = 0x7A6B5C4Du;
+  IREE_ASSERT_OK(QueueFillAndWait(test_device.device(), virtual_buffer.get(),
+                                  kTouchedSize, &kPattern, sizeof(kPattern)));
+
+  iree_hal_external_buffer_t external_buffer = {};
+  IREE_ASSERT_OK(iree_hal_allocator_export_buffer(
+      test_device.allocator(), virtual_buffer.get(),
+      IREE_HAL_EXTERNAL_BUFFER_TYPE_DEVICE_ALLOCATION,
+      IREE_HAL_EXTERNAL_BUFFER_FLAG_NONE, &external_buffer));
+  EXPECT_EQ(external_buffer.type,
+            IREE_HAL_EXTERNAL_BUFFER_TYPE_DEVICE_ALLOCATION);
+  EXPECT_EQ(external_buffer.size, recommended_page_size);
+  ASSERT_NE(external_buffer.handle.device_allocation.ptr, 0u);
+
+  std::array<uint32_t, kTouchedSize / sizeof(uint32_t)> observed = {};
+  IREE_ASSERT_OK(iree_hsa_memory_copy(
+      IREE_LIBHSA(&libhsa_), observed.data(),
+      (const void*)(uintptr_t)external_buffer.handle.device_allocation.ptr,
+      kTouchedSize));
+  for (uint32_t value : observed) {
+    EXPECT_EQ(value, kPattern);
+  }
+
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_FAILED_PRECONDITION,
+                        iree_hal_allocator_virtual_memory_release(
+                            test_device.allocator(), virtual_buffer.get()));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_FAILED_PRECONDITION,
+                        iree_hal_allocator_physical_memory_free(
+                            test_device.allocator(), physical_memory.get()));
+
+  IREE_ASSERT_OK(iree_hal_allocator_virtual_memory_unmap(
+      test_device.allocator(), virtual_buffer.get(), /*virtual_offset=*/0,
+      recommended_page_size));
 }
 
 TEST_F(AllocatorTest, UnsupportedExternalBufferImportsFailLoud) {
