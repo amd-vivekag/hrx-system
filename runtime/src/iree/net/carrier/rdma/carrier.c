@@ -1594,7 +1594,7 @@ static void iree_net_rdma_carrier_free_send_staging_pools(
   iree_net_rdma_send_staging_pool_t* pool = carrier->send_staging_pools;
   while (pool) {
     iree_net_rdma_send_staging_pool_t* next = pool->next;
-    iree_async_buffer_pool_free(pool->buffer_pool);
+    iree_async_buffer_pool_release(pool->buffer_pool);
     iree_allocator_free(carrier->base.host_allocator, pool);
     pool = next;
   }
@@ -1614,7 +1614,7 @@ static void iree_net_rdma_carrier_destroy(iree_net_carrier_t* base_carrier) {
       &carrier->send_reservation_table);
   if (iree_any_bit_set(carrier->flags,
                        IREE_NET_RDMA_CARRIER_FLAG_OWNS_RECV_POOL)) {
-    iree_async_buffer_pool_free(carrier->recv_pool);
+    iree_async_buffer_pool_release(carrier->recv_pool);
   }
   iree_net_rdma_carrier_free_send_staging_pools(carrier);
   iree_net_rdma_carrier_consume_failure_status(carrier);
@@ -3222,8 +3222,8 @@ static iree_status_t iree_net_rdma_carrier_add_send_staging_pool(
         carrier->base.host_allocator, &region);
   }
   if (iree_status_is_ok(status)) {
-    status = iree_async_buffer_pool_allocate(
-        region, carrier->base.host_allocator, &pool_node->buffer_pool);
+    status = iree_async_buffer_pool_create(region, carrier->base.host_allocator,
+                                           &pool_node->buffer_pool);
   }
   if (iree_status_is_ok(status)) {
     pool_node->next = carrier->send_staging_pools;
@@ -3234,7 +3234,7 @@ static iree_status_t iree_net_rdma_carrier_add_send_staging_pool(
   iree_async_region_release(region);
   iree_async_slab_release(slab);
   if (pool_node) {
-    iree_async_buffer_pool_free(pool_node->buffer_pool);
+    iree_async_buffer_pool_release(pool_node->buffer_pool);
     iree_allocator_free(carrier->base.host_allocator, pool_node);
   }
   return status;
@@ -3273,8 +3273,8 @@ static iree_status_t iree_net_rdma_carrier_create_recv_pool(
         carrier->base.host_allocator, &region);
   }
   if (iree_status_is_ok(status)) {
-    status = iree_async_buffer_pool_allocate(
-        region, carrier->base.host_allocator, &carrier->recv_pool);
+    status = iree_async_buffer_pool_create(region, carrier->base.host_allocator,
+                                           &carrier->recv_pool);
   }
   if (iree_status_is_ok(status)) {
     carrier->flags |= IREE_NET_RDMA_CARRIER_FLAG_OWNS_RECV_POOL;
