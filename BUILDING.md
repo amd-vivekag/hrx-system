@@ -72,13 +72,13 @@ iree-cmake-configure -DIREE_HAL_DRIVER_AMDGPU=ON
 iree-cmake-test -R hrx
 ```
 
-The repo also checks in POSIX Bazel launchers under `build_tools/bin/` for
-paths that need a stable source-tree wrapper:
+The repo also provides POSIX Bazel launchers for paths that need a stable
+wrapper; invoke them through `PATH`:
 
 ```bash
-build_tools/bin/iree-bazel-query 'rdeps(//runtime/..., //runtime/src/iree/base)'
-build_tools/bin/iree-bazel-cquery --output=files //runtime/src/iree/base
-build_tools/bin/iree-bazel-try -e 'int main() { return 0; }'
+iree-bazel-query 'rdeps(//runtime/..., //runtime/src/iree/base)'
+iree-bazel-cquery --output=files //runtime/src/iree/base
+iree-bazel-try -e 'int main() { return 0; }'
 ```
 
 `iree-bazel-run`, `iree-bazel-try`, and `iree-bazel-fuzz` build first and then

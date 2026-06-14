@@ -45,3 +45,29 @@ ctest --test-dir build/hrx-runtime --output-on-failure
 build/hrx-runtime/cts/hrx_cts_allocator
 build/hrx-runtime/cts/hrx_cts_transfer
 ```
+
+### Remote HAL Device
+
+The CTS launcher accepts the same remote HAL URI shape as `hrx-info`. A local
+smoke run can serve `local-task` over TCP and run a focused CTS binary through
+the remote HAL client:
+
+```bash
+iree-bazel-build \
+  --//runtime/config/hal:drivers=local-sync,local-task,null,remote \
+  //runtime/src/iree/tools/iree-serve-device \
+  //libhrx/cts:hrx_cts_transfer
+
+bazel-bin/runtime/src/iree/tools/iree-serve-device/iree-serve-device \
+  --device=local-task \
+  --bind=tcp://127.0.0.1:5000
+
+iree-bazel-test \
+  --//runtime/config/hal:drivers=local-sync,local-task,null,remote \
+  //libhrx/cts:hrx_cts_transfer \
+  --test_arg=--hrx-device=remote-tcp://127.0.0.1:5000
+```
+
+The launcher maps `remote-*://...` specs to `HRX_GPU_DRIVER` before calling
+`hrx_gpu_initialize()`, so the tests exercise the same HRX device lifecycle and
+stream/buffer API as a preloaded HIP application.

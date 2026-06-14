@@ -46,6 +46,11 @@ void seedInstalledCtsSourceDir(const char* argv0) {
   }
 }
 
+bool isRemoteDeviceSpec(const std::string& device_spec) {
+  return device_spec.compare(0, 7, "remote-") == 0 &&
+         device_spec.find("://") != std::string::npos;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -61,7 +66,7 @@ int main(int argc, char* argv[]) {
              Catch::Clara::Opt(hrx_library,
                                "path")["--hrx-library"]("Path to libhrx.so") |
              Catch::Clara::Opt(hrx_device_spec, "spec")["--hrx-device"](
-                 "Device spec (gpu:N or cpu:N)");
+                 "Device spec (gpu:N, cpu:N, or remote-*://URI)");
   session.cli(cli);
 
   int ret = session.applyCommandLine(argc, argv);
@@ -85,12 +90,25 @@ int main(int argc, char* argv[]) {
     // Parse device spec.
     hrx_accelerator_type_t type = HRX_ACCELERATOR_CPU;
     int index = 0;
-    if (hrx_device_spec.substr(0, 4) == "gpu:") {
+    if (isRemoteDeviceSpec(hrx_device_spec)) {
+      type = HRX_ACCELERATOR_GPU;
+      if (setenv("HRX_GPU_DRIVER", hrx_device_spec.c_str(),
+                 /*overwrite=*/1) != 0) {
+        fprintf(stderr, "Failed to set HRX_GPU_DRIVER for remote device\n");
+        return 1;
+      }
+    } else if (hrx_device_spec.substr(0, 4) == "gpu:") {
       type = HRX_ACCELERATOR_GPU;
       index = std::atoi(hrx_device_spec.c_str() + 4);
     } else if (hrx_device_spec.substr(0, 4) == "cpu:") {
       type = HRX_ACCELERATOR_CPU;
       index = std::atoi(hrx_device_spec.c_str() + 4);
+    } else {
+      fprintf(stderr,
+              "Invalid HRX device spec '%s' (expected gpu:N, cpu:N, or "
+              "remote-*://URI)\n",
+              hrx_device_spec.c_str());
+      return 1;
     }
 
     // Initialize accelerator.
