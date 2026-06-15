@@ -9,11 +9,15 @@ routing. Project-specific policy stays in each project under
 ## Commit Contract
 
 A successful Git commit must not commit stale formatter or generated-file
-output. The Git `pre-commit` hook uses commit scope: files staged for commit
-plus files changed by `HEAD`, so `git commit --amend` validates the commit being
-replaced without scanning the full feature branch. Test-bearing hook profiles
-run a mechanical fix pass first, stage files owned by those fixers, and then run
-the same profile in non-mutating check mode:
+output, and its commit message must carry public review metadata only. The Git
+`commit-msg` hook requires a leading subsystem tag such as `[Runtime]`, `[HAL]`,
+`[HAL/Remote]`, `[Net]`, `[Async]`, `[Task]`, or `[Build]`; rejects local-only
+bead identifiers such as `bd-*`; and keeps prose lines wrapped to 72 columns.
+The Git `pre-commit` hook uses commit scope: files staged for commit plus files
+changed by `HEAD`, so `git commit --amend` validates the commit being replaced
+without scanning the full feature branch. Test-bearing hook profiles run a
+mechanical fix pass first, stage files owned by those fixers, and then run the
+same profile in non-mutating check mode:
 
 ```bash
 python dev.py <lane> precommit --profile <profile> --commit
@@ -90,7 +94,10 @@ python dev.py cmake presubmit --profile default
 
 ## Lefthook Groups
 
-`pre-commit` is the installed Git hook. With `paranoid` or `ci` it runs fixups
+`commit-msg` is the installed message hook. It runs a cheap local check over the
+candidate commit message and is independent of build lane/profile selection.
+
+`pre-commit` is the installed file hook. With `paranoid` or `ci` it runs fixups
 first and then validates the same commit-scope set; with `default` it is
 check-only.
 

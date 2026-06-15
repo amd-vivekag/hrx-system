@@ -40,7 +40,71 @@ def input_scope(
     )
 
 
+def check_commit_message(text: str) -> tuple[bool, str]:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as message_file:
+        message_file.write(text)
+        message_file.flush()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ok = presubmit.run_commit_message_check(Path(message_file.name))
+        return ok, output.getvalue()
+
+
 class PresubmitTest(unittest.TestCase):
+    def test_commit_message_check_accepts_tagged_wrapped_message(self):
+        ok, output = check_commit_message(
+            "[HAL/Remote] Add frobnicator support\n"
+            "\n"
+            "Teach the remote HAL frobnicator to preserve callback ordering and\n"
+            "to report setup failures through the usual status propagation path.\n"
+            "\n"
+            "Tested:\n"
+            "  iree-bazel-test\n"
+            "  //runtime/src/iree/hal/remote/server:bulk_upload_receiver_test\n"
+            "\n"
+            "Co-Authored-By: Example Person <example.person@example.com>\n"
+            "# Please enter the commit message for your changes.\n"
+        )
+
+        self.assertTrue(ok, output)
+
+    def test_commit_message_check_requires_subject_tag(self):
+        ok, output = check_commit_message("Add frobnicator support\n\nWrapped body.\n")
+
+        self.assertFalse(ok)
+        self.assertIn("commit subject must start with a subsystem tag", output)
+        self.assertIn("[HAL/Remote]", output)
+
+    def test_commit_message_check_rejects_stale_tag_forms(self):
+        ok, output = check_commit_message("[HAL Remote] Add frobnicator support\n")
+
+        self.assertFalse(ok)
+        self.assertIn("stale tag [HAL Remote]", output)
+        self.assertIn("use [HAL/Remote]", output)
+
+    def test_commit_message_check_rejects_bead_references(self):
+        ok, output = check_commit_message(
+            "[Net] Fix transport ordering\n"
+            "\n"
+            "Closes bd-abcd.\n"
+            "Do not mention beads in public history.\n"
+        )
+
+        self.assertFalse(ok)
+        self.assertIn('forbidden commit-message watchword "bd-abcd"', output)
+        self.assertIn('forbidden commit-message watchword "beads"', output)
+
+    def test_commit_message_check_rejects_unwrapped_prose(self):
+        ok, output = check_commit_message(
+            "[Runtime] Add a very small feature\n"
+            "\n"
+            "This line is intentionally far too long for a Git commit message "
+            "body because it is prose and should be wrapped by the author.\n"
+        )
+
+        self.assertFalse(ok)
+        self.assertIn("wrap commit message lines to 72 columns", output)
+
     def test_semgrep_candidates_require_configured_prefix_and_extension(self):
         with (
             mock.patch.object(presubmit, "SEMGREP_PATH_PREFIXES", ("project/src/",)),

@@ -129,6 +129,33 @@ WATCHWORD_PATTERNS = (
     re.compile("DO" + "NOTSUBMIT"),
     re.compile("TODO before " + "submit", re.IGNORECASE),
 )
+COMMIT_MESSAGE_TAG_PATTERN = re.compile(r"^\[[A-Za-z0-9_./-]+\] .+")
+COMMIT_MESSAGE_STALE_TAG_HINTS = {
+    "[HAL Remote]": "use [HAL/Remote]",
+    "[Net/HAL]": "pick the primary owner, such as [HAL/Remote] or [Net]",
+    "[io_uring]": "use [Async]",
+}
+COMMIT_MESSAGE_TAG_SUGGESTIONS = (
+    "[Runtime]",
+    "[HAL]",
+    "[HAL/Remote]",
+    "[Net]",
+    "[Async]",
+    "[Task]",
+    "[Build]",
+    "[Docs]",
+    "[Tests]",
+)
+COMMIT_MESSAGE_FORBIDDEN_PATTERNS = (
+    re.compile(r"\bbd-[A-Za-z0-9][A-Za-z0-9.-]*\b", re.IGNORECASE),
+    re.compile(r"\bbeads?\b", re.IGNORECASE),
+)
+COMMIT_MESSAGE_MAX_LINE_LENGTH = 72
+COMMIT_MESSAGE_TRAILER_PATTERN = re.compile(
+    r"^(?:Co-Authored-By|Signed-off-by|Reviewed-by|Acked-by|Reported-by|"
+    r"Suggested-by|Change-Id): .+"
+)
+COMMIT_MESSAGE_SCISSORS_PATTERN = re.compile(r"^# -+ >8 -+")
 FAILURE_OUTPUT_LINE_LIMIT = 240
 
 
@@ -325,6 +352,11 @@ def parse_arguments() -> argparse.Namespace:
         help="Print the selected plan before running it.",
     )
     parser.add_argument(
+        "--commit-message",
+        metavar="PATH",
+        help="Check a Git commit message file and exit.",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Stream command output and print exact commands.",
@@ -337,6 +369,8 @@ def parse_arguments() -> argparse.Namespace:
 
     args = parser.parse_args()
     args.verbose = args.verbose or env_flag("IREE_PRESUBMIT_VERBOSE")
+    if args.commit_message:
+        return args
     if args.paths and (
         args.changed
         or args.staged
@@ -1166,6 +1200,86 @@ def run_watchwords(paths: list[str]) -> bool:
                 if match:
                     print(f'{path}:{index}: forbidden watchword "{match.group(0)}"')
                     ok = False
+    return ok
+
+
+def commit_message_content(path: Path) -> list[tuple[int, str]]:
+    """Returns user-authored commit-message lines from a Git message file."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"{path}: unable to read commit message: {e}")
+        return []
+
+    lines = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if COMMIT_MESSAGE_SCISSORS_PATTERN.match(line):
+            break
+        if line.startswith("#"):
+            continue
+        lines.append((line_number, line.rstrip()))
+
+    while lines and lines[0][1] == "":
+        lines.pop(0)
+    while lines and lines[-1][1] == "":
+        lines.pop()
+    return lines
+
+
+def is_commit_message_long_line_allowed(line: str) -> bool:
+    return (
+        COMMIT_MESSAGE_TRAILER_PATTERN.match(line) is not None
+        or line.startswith("  //")
+        or line.startswith("  runtime/")
+        or line.startswith("  libhrx/")
+        or line.startswith("  loom/")
+    )
+
+
+def is_commit_message_line_too_long(line: str) -> bool:
+    return len(
+        line
+    ) > COMMIT_MESSAGE_MAX_LINE_LENGTH and not is_commit_message_long_line_allowed(line)
+
+
+def run_commit_message_check(path: Path) -> bool:
+    lines = commit_message_content(path)
+    if not lines:
+        print(f"{path}: empty commit message")
+        return False
+
+    ok = True
+    subject_line_number, subject = lines[0]
+    if not COMMIT_MESSAGE_TAG_PATTERN.match(subject):
+        suggestions = ", ".join(COMMIT_MESSAGE_TAG_SUGGESTIONS)
+        print(
+            f"{path}:{subject_line_number}: commit subject must start with a "
+            f"subsystem tag; common tags: {suggestions}"
+        )
+        ok = False
+
+    for stale_tag, hint in COMMIT_MESSAGE_STALE_TAG_HINTS.items():
+        if subject.startswith(stale_tag + " "):
+            print(f"{path}:{subject_line_number}: stale tag {stale_tag}; {hint}")
+            ok = False
+
+    for line_number, line in lines:
+        for pattern in COMMIT_MESSAGE_FORBIDDEN_PATTERNS:
+            match = pattern.search(line)
+            if match:
+                print(
+                    f"{path}:{line_number}: forbidden commit-message watchword "
+                    f'"{match.group(0)}"'
+                )
+                ok = False
+        if is_commit_message_line_too_long(line):
+            print(
+                f"{path}:{line_number}: wrap commit message lines to "
+                f"{COMMIT_MESSAGE_MAX_LINE_LENGTH} columns "
+                f"({len(line)} columns)"
+            )
+            ok = False
+
     return ok
 
 
@@ -2328,6 +2442,8 @@ def run_presubmit_with_source_guard(
 
 def main() -> int:
     args = parse_arguments()
+    if args.commit_message:
+        return 0 if run_commit_message_check(Path(args.commit_message)) else 1
     inputs = presubmit_inputs(args)
     projects = projects_for_paths(inputs.selected_paths)
     if args.fix:
