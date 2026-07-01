@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 load("//build_tools/amdgpu:binary.bzl", "iree_amdgpu_binary_variants_embed_data")
+load("//build_tools/embed_data:build_defs.bzl", "iree_c_embed_data")
 load("//libhrx/build_tools/bazel:cc.bzl", "hrx_cc_library")
 load("//libhrx/build_tools/bazel:cts.bzl", "hrx_cts_test")
 
@@ -27,6 +28,25 @@ iree_amdgpu_binary_variants_embed_data(
     tags = ["manual"],
     target = "amdgcn-amd-amdhsa",
     target_selectors_flag = "//runtime/src/iree/hal/drivers/amdgpu:targets",
+)
+
+# Pre-built HIP code objects (standard hipcc kernarg ABI) for the HIP launch
+# tests. These must exercise the shim's pointer-resolution / hidden-kernarg
+# path, which the in-tree AMDGPU device-library kernels (direct-argument ABI)
+# do not, so they are checked in as assets rather than compiled here. See
+# tests/hip_launch/hip_launch_kernels.hip for the source and regeneration
+# instructions. flatten = True keeps the embedded table keyed by bare filename.
+iree_c_embed_data(
+    name = "hip_launch_test_kernels",
+    testonly = True,
+    srcs = [
+        "tests/hip_launch/add100_gfx1201.co",
+        "tests/hip_launch/add100_gfx942.co",
+    ],
+    c_file_output = "hip_launch_test_kernels.c",
+    flatten = True,
+    h_file_output = "hip_launch_test_kernels.h",
+    identifier = "hrx_cts_hip_launch_test_kernels",
 )
 
 hrx_cc_library(
@@ -115,6 +135,23 @@ hrx_cts_test(
     deps = [
         ":amdgpu_executable_test_kernels",
         "//build_tools/amdgpu:target_map_h",
+    ],
+)
+
+hrx_cts_test(
+    name = "hip_launch",
+    srcs = ["tests/hip_launch/hip_launch_test.cpp"],
+    args = [
+        "--hip-library",
+        "$(location //libhrx/src/binding/hip:amdhip64)",
+        "--hrx-device",
+        "none",
+    ],
+    data = ["//libhrx/src/binding/hip:amdhip64"],
+    tags = AMD_GPU_CTS_TAGS,
+    deps = [
+        ":hip_launch_test_kernels",
+        "//libhrx/src/binding/hip:api_hdrs",
     ],
 )
 

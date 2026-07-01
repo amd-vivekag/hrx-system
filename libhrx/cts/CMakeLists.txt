@@ -30,6 +30,23 @@ iree_amdgpu_binary_variants_embed_data(
   PUBLIC
 )
 
+iree_c_embed_data(
+  NAME
+    hip_launch_test_kernels
+  SRCS
+    "tests/hip_launch/add100_gfx1201.co"
+    "tests/hip_launch/add100_gfx942.co"
+  C_FILE_OUTPUT
+    "hip_launch_test_kernels.c"
+  H_FILE_OUTPUT
+    "hip_launch_test_kernels.h"
+  IDENTIFIER
+    "hrx_cts_hip_launch_test_kernels"
+  TESTONLY
+  FLATTEN
+  PUBLIC
+)
+
 iree_cc_library(
   NAME
     core
@@ -228,6 +245,31 @@ hrx_cc_test(
   ARGS
     "--hrx-library"
     "$<TARGET_FILE:libhrx::src::libhrx::hrx>"
+  LABELS
+    "runtime-resource=amd-gpu"
+)
+
+hrx_cc_test(
+  NAME
+    hrx_cts_hip_launch
+  SRCS
+    "tests/hip_launch/hip_launch_test.cpp"
+  DATA
+    libhrx::src::binding::hip::amdhip64
+    libhrx::src::libhrx::hrx
+  DEPS
+    ::core
+    ::hip_launch_test_kernels
+    iree::third_party::catch2
+    libhrx::src::binding::hip::api_hdrs
+    libhrx_defs
+  ARGS
+    "--hrx-library"
+    "$<TARGET_FILE:libhrx::src::libhrx::hrx>"
+    "--hip-library"
+    "$<TARGET_FILE:libhrx::src::binding::hip::amdhip64>"
+    "--hrx-device"
+    "none"
   LABELS
     "runtime-resource=amd-gpu"
 )
